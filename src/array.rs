@@ -240,6 +240,10 @@ pub struct Array<D: Dev> {
     /// Logged transactions not yet written in place, oldest first, and
     /// the newest image of each of their blocks by drive and offset.
     waiting: Vec<Txn>,
+    /// Drives that refused a write or a flush and are to be given up.
+    sick: RefCell<Vec<DriveId>>,
+    /// Giving up drives is under way.
+    evicting: bool,
     /// Checksum blocks as they are on the drives, by drive and offset,
     /// so that a read need not fetch three of them for every unit.
     csum_cache: RefCell<HashMap<(DriveId, u64), Vec<u8>>>,
@@ -249,6 +253,8 @@ pub struct Array<D: Dev> {
     pub stats: Stats,
     /// Times the log filled and was started again.
     pub log_resets: u64,
+    /// Drives given up for refusing a write or a flush.
+    pub evicted: u64,
 }
 
 /// Where the log stands. The log area is the log chunks' slabs end to
@@ -289,12 +295,15 @@ impl<D: Dev> Array<D> {
             in_log: HashSet::new(),
             csum_pending: RefCell::new(HashMap::new()),
             waiting: Vec::new(),
+            sick: RefCell::new(Vec::new()),
+            evicting: false,
             csum_cache: RefCell::new(HashMap::new()),
             waiting_blocks: HashMap::new(),
             waiting_bytes: 0,
             log,
             stats: Stats::default(),
             log_resets: 0,
+            evicted: 0,
         })
     }
 
@@ -432,15 +441,12 @@ impl<D: Dev> Array<D> {
         }
         let bytes = encode_map(&self.pool);
         let at = map_area(self.pool.generation);
-        let mut copies = 0;
-        for dev in self.devs.iter().flatten() {
-            dev.write(at, &bytes).map_err(|_| Error::Io)?;
-            copies += 1;
-        }
-        for dev in self.devs.iter().flatten() {
-            dev.flush().map_err(|_| Error::Io)?;
-        }
-        if copies == 0 {
+        // A drive that will not take the map is one to give up; the
+        // map is on the drives if it is whole on any of them.
+        let drives = 0..self.devs.len() as DriveId;
+        let took: Vec<DriveId> = drives.filter(|&d| self.dw(d, at, &bytes)).collect();
+        // Every one of them is flushed, not only the first that works.
+        if took.into_iter().filter(|&d| self.df(d)).count() == 0 {
             return Err(Error::Io);
         }
         self.map_stale = false;
@@ -544,9 +550,7 @@ impl<D: Dev> Array<D> {
         for (id, within, range) in self.log_pieces(at, (data.len() / B) as u64) {
             let mut copies = 0;
             for m in &self.pool.chunks[id as usize].members {
-                if let Some(dev) = self.writable(m.drive) {
-                    dev.write(slab_offset(*m) + within * BLOCK, &data[range.clone()])
-                        .map_err(|_| Error::Io)?;
+                if self.dw(m.drive, slab_offset(*m) + within * BLOCK, &data[range.clone()]) {
                     copies += 1;
                 }
             }
@@ -559,10 +563,9 @@ impl<D: Dev> Array<D> {
 
     fn log_flush(&self) -> Result<(), Error> {
         for &id in &self.log.chunks {
-            for m in &self.pool.chunks[id as usize].members {
-                if let Some(dev) = self.writable(m.drive) {
-                    dev.flush().map_err(|_| Error::Io)?;
-                }
+            let members = &self.pool.chunks[id as usize].members;
+            if members.iter().filter(|m| self.df(m.drive)).count() == 0 {
+                return Err(Error::Io);
             }
         }
         Ok(())
@@ -587,10 +590,7 @@ impl<D: Dev> Array<D> {
     /// there.
     fn apply(&self, txn: &Txn) {
         for e in &txn.extents {
-            if let Some(dev) = self.writable(e.drive) {
-                let _ = dev.write(e.off, &e.data);
-                self.remember(e.drive, e.off, &e.data);
-            }
+            self.dw(e.drive, e.off, &e.data);
         }
     }
 
@@ -598,8 +598,11 @@ impl<D: Dev> Array<D> {
     /// again from its first block.
     fn checkpoint(&mut self) -> Result<(), Error> {
         self.sync_log()?;
-        for dev in self.devs.iter().flatten() {
-            dev.flush().map_err(|_| Error::Io)?;
+        self.flush_drives();
+        // A drive that failed just now holds stripes that are not
+        // settled; it goes first, and that checkpoints again.
+        if !self.evicting && !self.sick.borrow().is_empty() {
+            return self.evict();
         }
         self.log_write(0, &encode_super(self.log.seq, self.pool.id))?;
         self.log_flush()?;
@@ -607,7 +610,7 @@ impl<D: Dev> Array<D> {
         self.log_resets += 1;
         self.unsettled.clear();
         self.in_log.clear();
-        Ok(())
+        self.evict()
     }
 
     /// Logs a transaction and lets its writes wait; then, once the log
@@ -655,7 +658,7 @@ impl<D: Dev> Array<D> {
         if self.waiting_bytes > WAITING_LIMIT {
             self.sync_log()?;
         }
-        Ok(())
+        self.evict()
     }
 
     /// Keeps a transaction's writes in memory until the log is durable
@@ -698,19 +701,75 @@ impl<D: Dev> Array<D> {
             run.extend_from_slice(&data);
         }
         self.place(at.0, at.1, &run);
-        Ok(())
+        self.evict()
     }
 
-    /// Writes in place, if the drive is there. Errors are not handled
-    /// yet.
     fn place(&self, drive: DriveId, off: u64, data: &[u8]) {
-        if data.is_empty() {
-            return;
+        if !data.is_empty() {
+            self.dw(drive, off, data);
         }
-        if let Some(dev) = self.writable(drive) {
-            let _ = dev.write(off, data);
-            self.remember(drive, off, data);
+    }
+
+    /// Writes to a drive, if it is there. A drive that refuses is noted
+    /// as one to give up; whether the write is on the drive is the
+    /// answer.
+    fn dw(&self, drive: DriveId, off: u64, data: &[u8]) -> bool {
+        let Some(dev) = self.writable(drive) else { return false };
+        if dev.write(off, data).is_err() {
+            self.sick.borrow_mut().push(drive);
+            return false;
         }
+        self.remember(drive, off, data);
+        true
+    }
+
+    /// Flushes a drive, if it is there; as `dw` for one that refuses.
+    fn df(&self, drive: DriveId) -> bool {
+        let Some(dev) = self.writable(drive) else { return false };
+        if dev.flush().is_err() {
+            self.sick.borrow_mut().push(drive);
+            return false;
+        }
+        true
+    }
+
+    fn flush_drives(&self) {
+        for d in 0..self.devs.len() {
+            self.df(d as DriveId);
+        }
+    }
+
+    /// Gives up every drive that has refused a write or a flush: what
+    /// it holds can no longer be relied on, and the pool carries on
+    /// without it. If that would leave more drives without their data
+    /// than parity covers, the drive stays and the error is the
+    /// caller's: nothing more can be promised.
+    fn evict(&mut self) -> Result<(), Error> {
+        if self.evicting {
+            return Ok(());
+        }
+        self.evicting = true;
+        let mut result = Ok(());
+        loop {
+            let Some(drive) = self.sick.borrow_mut().pop() else { break };
+            if self.devs[drive as usize].is_none() {
+                continue;
+            }
+            let without = self
+                .pool
+                .drives
+                .iter()
+                .filter(|d| d.state != DriveState::Ok || d.id == drive)
+                .count();
+            if without > self.pool.policy.parity as usize {
+                result = Err(Error::Io);
+                continue;
+            }
+            self.fail_drive(drive);
+            self.evicted += 1;
+        }
+        self.evicting = false;
+        result
     }
 
     /// Keeps the checksum blocks held in memory in step with a write
@@ -877,13 +936,14 @@ impl<D: Dev> Array<D> {
     /// One drive write: into the transaction if there is one, else in
     /// place now. Nothing for a drive that is gone.
     fn put(&self, txn: Option<&mut Txn>, drive: DriveId, off: u64, data: &[u8]) {
-        let Some(dev) = self.writable(drive) else { return };
+        if self.writable(drive).is_none() {
+            return;
+        }
         match txn {
             Some(t) => t.put(drive, off, data),
             None => {
                 debug_assert!(self.waiting.is_empty(), "written in place ahead of the log");
-                let _ = dev.write(off, data);
-                self.remember(drive, off, data);
+                self.dw(drive, off, data);
             }
         }
     }
@@ -1307,7 +1367,8 @@ impl<D: Dev> Array<D> {
         // Whatever the slab held before must not pass for checksums or
         // a bitmap.
         let head = vec![0u8; (SLAB_HEADER + CSUM_REGION) as usize];
-        dev.write(slab_offset(new), &head).map_err(|_| Error::Io)?;
+        let _ = dev;
+        self.dw(to, slab_offset(new), &head);
         self.forget_csums();
 
         let mut there = c.clone();
@@ -1328,8 +1389,12 @@ impl<D: Dev> Array<D> {
         }
         let bitmap = self.bitmap_block(chunk);
         self.put(None, to, bitmap_offset(new), &bitmap);
-        for dev in self.devs.iter().flatten() {
-            dev.flush().map_err(|_| Error::Io)?;
+        self.flush_drives();
+        // The map may name the new slab only if all of it is there.
+        let refused = self.sick.borrow().contains(&to);
+        self.evict()?;
+        if refused {
+            return Err(Error::Io);
         }
 
         let (old, _) = self.pool.move_member(chunk, member, to).map_err(|_| Error::CannotMove)?;
@@ -1411,12 +1476,13 @@ impl<D: Dev> Array<D> {
         // before a map names them.
         let zero = vec![0u8; B];
         for m in pool.chunks[first..].iter().flat_map(|c| &c.members) {
-            if let Some(dev) = self.writable(m.drive) {
-                dev.write(bitmap_offset(*m), &zero).map_err(|_| Error::Io)?;
-            }
+            self.dw(m.drive, bitmap_offset(*m), &zero);
         }
-        for dev in self.devs.iter().flatten() {
-            dev.flush().map_err(|_| Error::Io)?;
+        self.flush_drives();
+        if !self.sick.borrow().is_empty() {
+            // Not on a drive that has just refused a write.
+            self.evict()?;
+            return Err(Error::Io);
         }
         self.pool = pool;
         self.written.resize(self.pool.chunks.len(), vec![0u64; BITMAP_WORDS]);
@@ -1459,6 +1525,11 @@ impl<D: Dev> Array<D> {
                 if fix.iter().any(|&f| f) {
                     self.stats.parity_rewritten += 1;
                     self.store(&c, &sh, s, &st, &fix, &fix, 0..BPU, None);
+                }
+                // A drive that would not take a repair is given up
+                // before anything more is read from it.
+                if !self.sick.borrow().is_empty() {
+                    let _ = self.evict();
                 }
             }
         }
@@ -1526,6 +1597,10 @@ impl<D: Dev> Array<D> {
         }
         // All of it durable before the drive is trusted.
         self.checkpoint()?;
+        if self.devs[drive as usize].is_none() {
+            // It refused a write and has been given up again.
+            return Err(Error::Io);
+        }
         self.pool.drives[drive as usize].state = DriveState::Ok;
         self.write_map()?;
         Ok(rebuilt)
@@ -2181,6 +2256,94 @@ mod tests {
             assert_eq!((report.stripes, report.lost.len()), (stripes, 0), "round {round}");
             a = Array::assemble(devs.clone()).unwrap();
         }
+        model.check(&mut a);
+    }
+
+    #[test]
+    fn a_drive_that_refuses_writes_is_given_up() {
+        let (mut a, devs, mut model) = mixed(50, 80);
+        devs[2].set_fail_writes(true);
+        scribble(&mut a, &mut model, &mut Rng::new(51), 80);
+        a.flush().unwrap();
+        assert_eq!(a.evicted, 1);
+        assert_eq!(a.pool().drives[2].state, DriveState::Missing);
+        model.check(&mut a);
+        // Its stale contents are not used if it turns up again, and
+        // one more drive may go.
+        devs[2].set_fail_writes(false);
+        for x in [0, 1, 3, 4, 5] {
+            let (mut b, _) = fork(&mut a, &devs);
+            assert_eq!(b.pool().drives[2].state, DriveState::Missing);
+            b.fail_drive(x);
+            model.check(&mut b);
+        }
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+    }
+
+    #[test]
+    fn a_third_failing_drive_is_an_error_not_a_loss() {
+        let (mut a, devs, mut model) = mixed(52, 60);
+        for d in [1, 4] {
+            devs[d].set_fail_writes(true);
+            scribble(&mut a, &mut model, &mut Rng::new(53 + d as u64), 20);
+            a.flush().unwrap();
+        }
+        assert_eq!(a.evicted, 2);
+        model.check(&mut a);
+        // A third cannot be given up: writes fail, and what was
+        // written before is still read.
+        devs[0].set_fail_writes(true);
+        let failed = (0..40).any(|i| {
+            a.write(i * 64 * BLOCK, &vec![9u8; 64 * B]).and_then(|_| a.flush()).is_err()
+        });
+        assert!(failed, "writes went on with three drives refusing them");
+        assert_eq!(a.evicted, 2);
+        assert_ne!(a.pool().drives[0].state, DriveState::Missing);
+    }
+
+    #[test]
+    fn a_sector_that_cannot_be_rewritten_costs_the_drive_not_the_data() {
+        let (mut a, devs, model) = mixed(56, 60);
+        let (c, sh) = a.chunk(dc(&a, 0));
+        let s = a.written_stripes(c.id)[0];
+        let m = c.members[sh.member(s, 0)];
+        let off = unit_offset(m, s);
+        devs[m.drive as usize].corrupt(off);
+        devs[m.drive as usize].set_unwritable(off);
+        let report = a.scrub();
+        assert!(report.lost.is_empty());
+        assert_eq!(a.evicted, 1);
+        assert_eq!(a.pool().drives[m.drive as usize].state, DriveState::Missing);
+        model.check(&mut a);
+        // Nothing is left to mend over and over.
+        let again = a.scrub();
+        assert_eq!((again.repaired, again.lost.len()), (Stats::default(), 0));
+    }
+
+    #[test]
+    fn a_move_or_a_rebuild_onto_a_drive_that_refuses_writes_fails() {
+        let (mut a, devs) = roomy(1);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(57), 60);
+        let chunk = dc(&a, 0);
+        let members = a.pool().chunks[chunk as usize].members.clone();
+        let to = elsewhere(&a, chunk);
+        // The slab it would get has a sector that cannot be written.
+        let target = a.pool().move_target(chunk, 0, to).unwrap();
+        devs[to as usize].set_unwritable(unit_offset(target, a.written_stripes(chunk)[0]));
+        assert_eq!(a.move_slab(chunk, 0, to), Err(Error::Io));
+        assert_eq!(a.pool().chunks[chunk as usize].members, members, "the map is as it was");
+        assert_eq!(a.pool().drives[to as usize].state, DriveState::Missing);
+        model.check(&mut a);
+
+        // A replacement that takes its superblock and nothing more.
+        let gone = members[1].drive;
+        a.fail_drive(gone);
+        let new = Arc::new(MemDev::new(drive_bytes(3)));
+        new.set_unwritable(unit_offset(members[1], a.written_stripes(chunk)[0]));
+        assert_eq!(a.replace(gone, new), Err(Error::Io));
+        assert_eq!(a.pool().drives[gone as usize].state, DriveState::Missing);
         model.check(&mut a);
     }
 

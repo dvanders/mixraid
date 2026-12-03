@@ -160,6 +160,9 @@ fn scrub(args: &[String]) -> Result<(), String> {
     }
     let r = a.scrub();
     println!("{} stripes checked", r.stripes);
+    if a.evicted > 0 {
+        println!("gave up {} drive(s) that refused a write; see status", a.evicted);
+    }
     println!(
         "repaired: {} data blocks, {} parity blocks, {} checksums; {} stripes with parity that did not match",
         r.repaired.data_repaired, r.repaired.parity_repaired, r.repaired.csum_repaired, r.repaired.parity_rewritten

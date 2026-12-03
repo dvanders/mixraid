@@ -88,6 +88,10 @@ struct Inner {
     pending: Vec<(u64, Box<[u8]>)>,
     unreadable: HashSet<u64>,
     drop_writes: bool,
+    /// Writes and flushes are refused: the drive is dying.
+    fail_writes: bool,
+    /// Blocks that cannot be written: sectors past remapping.
+    unwritable: HashSet<u64>,
     writes: u64,
 }
 
@@ -161,6 +165,17 @@ impl MemDev {
     }
 
     /// Lost writes: while set, writes report success and store nothing.
+    /// The drive refuses every write and flush from now on, or stops
+    /// refusing them.
+    pub fn set_fail_writes(&self, on: bool) {
+        self.inner.lock().unwrap().fail_writes = on;
+    }
+
+    /// The block at `off` cannot be written any more.
+    pub fn set_unwritable(&self, off: u64) {
+        self.inner.lock().unwrap().unwritable.insert(off / BLOCK);
+    }
+
     pub fn set_drop_writes(&self, on: bool) {
         self.inner.lock().unwrap().drop_writes = on;
     }
@@ -210,6 +225,9 @@ impl Dev for MemDev {
         self.check(off, buf.len())?;
         let mut g = self.inner.lock().unwrap();
         let blocks = buf.len() / B;
+        if g.fail_writes || (0..blocks as u64).any(|i| g.unwritable.contains(&(off / BLOCK + i))) {
+            return Err(IoError);
+        }
         // A write cut by the power going reaches the cache in part.
         let take = match self.tick() {
             Tick::Run => blocks,
@@ -241,6 +259,9 @@ impl Dev for MemDev {
             Tick::Cut | Tick::Dead => return Err(IoError),
         }
         let mut g = self.inner.lock().unwrap();
+        if g.fail_writes {
+            return Err(IoError);
+        }
         let pending = std::mem::take(&mut g.pending);
         for (n, data) in pending {
             g.durable.insert(n, data);

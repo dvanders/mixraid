@@ -32,6 +32,7 @@ fn handle<D: Dev>(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, ar
         return -libc::EINVAL;
     }
     let mut array = array.lock().unwrap();
+    let evicted = array.evicted;
     let done = match op {
         libublk::sys::UBLK_IO_OP_DISCARD => array.discard(off, bytes as u64).map(|_| ()),
         libublk::sys::UBLK_IO_OP_READ => {
@@ -44,6 +45,16 @@ fn handle<D: Dev>(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, ar
         libublk::sys::UBLK_IO_OP_FLUSH => array.flush(),
         _ => return -libc::EOPNOTSUPP,
     };
+    if array.evicted > evicted {
+        let gone: Vec<_> = array
+            .pool()
+            .drives
+            .iter()
+            .filter(|d| d.state == crate::alloc::DriveState::Missing)
+            .map(|d| d.id)
+            .collect();
+        eprintln!("mixraid: gave up a drive that refused a write; drives gone now: {gone:?}");
+    }
     match done {
         Ok(()) => bytes as i32,
         Err(e) => {
