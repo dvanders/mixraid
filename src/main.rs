@@ -32,8 +32,8 @@ mixraid rebalance FILE...
     Carries on with an add that was interrupted. Name every file, the
     added one too.
 mixraid status FILE...
-    Shows a pool's drives and size. Like serve, it gives up drives of the
-    pool that are not among FILE.
+    Shows a pool's drives and size, as its map on FILE has them. Changes
+    nothing, and works while the pool is served.
 
 Sizes: 12.7T or 12.7TiB (binary, as lsblk prints), 14TB (decimal, as on
 the label), or bytes. Defaults: --parity 2, --max-width 16, --log 4G.";
@@ -135,7 +135,20 @@ fn create(args: &[String]) -> Result<(), String> {
 }
 
 fn status(args: &[String]) -> Result<(), String> {
-    describe(&assemble(args)?);
+    if args.is_empty() {
+        return Err(format!("no files given\n{USAGE}"));
+    }
+    let devs = args
+        .iter()
+        .map(|p| FileDev::open_read_only(std::path::Path::new(p)).map_err(|e| format!("{p}: {e}")))
+        .collect::<Result<Vec<_>, String>>()?;
+    let (pool, here) = Array::look(devs).map_err(|e| format!("cannot read the pool: {e:?}"))?;
+    println!("pool {:016x}, map generation {}, parity {}", pool.id, pool.generation, pool.policy.parity);
+    for (d, here) in pool.drives.iter().zip(here) {
+        let absent = if here || d.state == DriveState::Missing { "" } else { "  (not among the files)" };
+        println!("  drive {} {:>12}  {:?}{absent}", d.id, size::show(d.bytes), d.state);
+    }
+    println!("size {}", size::show(mixraid::geom::AddrMap::new(&pool).size()));
     Ok(())
 }
 
@@ -191,10 +204,12 @@ fn add(args: &[String]) -> Result<(), String> {
         Err(mixraid::array::Error::MixedPools) => assemble(rest)?,
         Err(e) => return Err(format!("cannot open the pool: {e:?}")),
     };
-    let dev = FileDev::open(path).map_err(|e| format!("{new}: {e}"))?;
-    match a.member(&dev) {
+    // The pool holds NEW open and locked if it is a member.
+    let probe = FileDev::open_read_only(path).map_err(|e| format!("{new}: {e}"))?;
+    match a.member(&probe) {
         Some(n) => println!("{new} is drive {n} of the pool already"),
         None => {
+            let dev = FileDev::open(path).map_err(|e| format!("{new}: {e}"))?;
             let n = a.add(dev).map_err(|e| format!("{new}: {e:?}"))?;
             println!("{new} is drive {n}");
         }

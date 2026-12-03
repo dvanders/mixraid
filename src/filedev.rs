@@ -16,8 +16,26 @@ pub struct FileDev {
 }
 
 impl FileDev {
+    /// Opens the file for a pool to use, and locks it: a second mixraid
+    /// working on the same pool would ruin it.
     pub fn open(path: &Path) -> std::io::Result<FileDev> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let dev = Self::open_as(path, true)?;
+        dev.file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => {
+                std::io::Error::other("in use by another mixraid (is the pool being served?)")
+            }
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        Ok(dev)
+    }
+
+    /// Opens the file to look at only, whoever else has it open.
+    pub fn open_read_only(path: &Path) -> std::io::Result<FileDev> {
+        Self::open_as(path, false)
+    }
+
+    fn open_as(path: &Path, write: bool) -> std::io::Result<FileDev> {
+        let file = OpenOptions::new().read(true).write(write).open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::other("only regular files are supported so far"));

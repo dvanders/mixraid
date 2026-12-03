@@ -299,11 +299,9 @@ impl<D: Dev> Array<D> {
         Ok(a)
     }
 
-    /// The array on these drives, in any order, as a power cut or a
-    /// clean stop left it. Drives that are not of the pool, or that the
-    /// pool had already given up, are left alone. Drives of the pool
-    /// that are not here are given up now.
-    pub fn assemble(devs: Vec<D>) -> Result<Array<D>, Error> {
+    /// The pool these drives carry, by its newest whole map, and each
+    /// drive in its place if that map still expects it. Reads only.
+    fn find(devs: Vec<D>) -> Result<(Pool, Vec<Option<D>>), Error> {
         let mut blk = vec![0u8; B];
         let mut found: Vec<(Superblock, D)> = Vec::new();
         for dev in devs {
@@ -339,7 +337,7 @@ impl<D: Dev> Array<D> {
                 }
             }
         }
-        let mut pool = newest.ok_or(Error::NotAPool)?;
+        let pool = newest.ok_or(Error::NotAPool)?;
 
         // Each drive goes to its place if the map still expects it.
         let mut slots: Vec<Option<D>> = pool.drives.iter().map(|_| None).collect();
@@ -353,6 +351,24 @@ impl<D: Dev> Array<D> {
                 slots[i] = Some(dev);
             }
         }
+        Ok((pool, slots))
+    }
+
+    /// The pool on these drives as its map describes it, and which of
+    /// its drives are among them. Nothing is written, so this is safe
+    /// while the pool is being served; the map may then be a moment
+    /// old.
+    pub fn look(devs: Vec<D>) -> Result<(Pool, Vec<bool>), Error> {
+        let (pool, slots) = Self::find(devs)?;
+        Ok((pool, slots.iter().map(Option::is_some).collect()))
+    }
+
+    /// The array on these drives, in any order, as a power cut or a
+    /// clean stop left it. Drives that are not of the pool, or that the
+    /// pool had already given up, are left alone. Drives of the pool
+    /// that are not here are given up now.
+    pub fn assemble(devs: Vec<D>) -> Result<Array<D>, Error> {
+        let (mut pool, slots) = Self::find(devs)?;
         // Giving up a drive is for good. It is refused if that would
         // leave more drives without their data than parity covers: the
         // absent ones may only be unplugged, or these may be the stale

@@ -113,7 +113,7 @@ From then on `new2.img` is drive 2. An interrupted rebuild carries on
 the next time the pool is opened with the new file among the others.
 
 **Careful:** opening a pool without one of its drives (`serve`, `scrub`,
-`status`, `replace`, `add`) records that drive as gone. It cannot simply be
+`replace`, `add`) records that drive as gone. It cannot simply be
 added back afterwards; it has to be rebuilt with `replace`. Name all the
 files unless a drive really is lost. A pool missing more drives than it
 has parity refuses to open.
