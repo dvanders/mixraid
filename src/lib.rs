@@ -8,11 +8,14 @@ pub mod alloc;
 pub mod array;
 pub mod crc;
 pub mod dev;
+pub mod filedev;
 pub mod geom;
 pub mod layout;
 pub mod log;
 pub mod meta;
 pub mod parity;
+#[cfg(target_os = "linux")]
+pub mod serve;
 pub mod size;
 #[cfg(test)]
 mod crashtest;

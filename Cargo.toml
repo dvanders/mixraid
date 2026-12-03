@@ -8,6 +8,10 @@ publish = false
 
 [dependencies]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libublk = "0.4.8"
+libc = "0.2"
+
 # The fault tests push gigabytes through table-driven parity.
 [profile.test]
 opt-level = 2
