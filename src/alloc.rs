@@ -266,6 +266,40 @@ impl Pool {
         Ok(())
     }
 
+    /// The slab a move of `member` of `chunk` to drive `to` would take:
+    /// the lowest free one there. A chunk has at most one slab on any
+    /// drive, so `to` may not hold another of its members.
+    pub fn move_target(&self, chunk: ChunkId, member: usize, to: DriveId) -> Result<SlabRef, String> {
+        let c = self.chunks.get(chunk as usize).ok_or("no such chunk")?;
+        if member >= c.members.len() {
+            return Err("the chunk has no such member".into());
+        }
+        if c.members.iter().any(|m| m.drive == to) {
+            return Err(format!("chunk {chunk} already has a slab on drive {to}"));
+        }
+        let d = self.drives.get(to as usize).ok_or("no such drive")?;
+        let slab = *d.free.last().ok_or(format!("drive {to} has no free slab"))?;
+        Ok(SlabRef { drive: to, slab })
+    }
+
+    /// Moves `member` of `chunk` to drive `to`, freeing the slab it had.
+    /// Returns the old and the new slab. Only the map changes here.
+    pub fn move_member(
+        &mut self,
+        chunk: ChunkId,
+        member: usize,
+        to: DriveId,
+    ) -> Result<(SlabRef, SlabRef), String> {
+        let new = self.move_target(chunk, member, to)?;
+        self.drives[to as usize].free.pop();
+        let old = std::mem::replace(&mut self.chunks[chunk as usize].members[member], new);
+        let free = &mut self.drives[old.drive as usize].free;
+        // Highest first.
+        let at = free.partition_point(|&s| s > old.slab);
+        free.insert(at, old.slab);
+        Ok((old, new))
+    }
+
     /// Allocates data chunks until no more fit.
     pub fn fill(&mut self) {
         while self.alloc_chunk().is_some() {}
@@ -387,6 +421,29 @@ mod tests {
         assert_eq!(data_slabs(&p), 14);
         let mut two = Pool::new(Policy::default(), &drives[..2]).unwrap();
         assert!(two.alloc_log(1).is_err());
+    }
+
+    #[test]
+    fn a_member_moves_to_a_free_slab() {
+        let mut p = Pool::new(Policy { parity: 2, max_width: 3 }, &[slabs(2); 5]).unwrap();
+        let c = p.alloc_chunk().unwrap();
+        check_invariants(&p);
+        let before = p.chunks[c as usize].members.clone();
+        let inside = before[1].drive;
+        let outside = (0..5).find(|d| before.iter().all(|m| m.drive != *d)).unwrap();
+        assert!(p.move_member(c, 1, inside).is_err(), "two slabs of a chunk on one drive");
+        assert!(p.move_member(c, 9, outside).is_err());
+        let free = p.drives[outside as usize].free_slabs();
+        let (old, new) = p.move_member(c, 1, outside).unwrap();
+        assert_eq!(old, before[1]);
+        assert_eq!(p.chunks[c as usize].members[1], new);
+        assert_eq!(p.drives[outside as usize].free_slabs(), free - 1);
+        assert_eq!(p.drives[old.drive as usize].free_slabs(), p.drives[old.drive as usize].slabs());
+        check_invariants(&p);
+        // The freed slab is handed out again, lowest first.
+        let (_, back) = p.move_member(c, 1, old.drive).unwrap();
+        assert_eq!(back, old);
+        check_invariants(&p);
     }
 
     #[test]

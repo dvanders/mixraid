@@ -155,7 +155,9 @@ ublk server is Linux-only.
 
 - Real disks: only regular files are accepted (no O_DIRECT yet).
 - Drive write errors are not handled.
-- Adding and removing drives, rebalancing.
+- Adding and removing drives, rebalancing. The primitive under all
+  three, moving one slab of a chunk to another drive safely across a
+  power cut, is in the engine; the commands are not.
 - Scrub and replace while the pool is served.
 - More than one thread.
 

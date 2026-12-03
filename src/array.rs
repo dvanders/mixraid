@@ -50,7 +50,7 @@ use crate::dev::Dev;
 use crate::geom::{
     bitmap_offset, csum_place, slab_offset, unit_offset, AddrMap, Shape, BLOCKS_PER_UNIT,
 };
-use crate::layout::{units_per_slab, BLOCK, SLAB, STRIPE_UNIT};
+use crate::layout::{units_per_slab, BLOCK, CSUM_REGION, SLAB, SLAB_HEADER, STRIPE_UNIT};
 use crate::log::{encode_super, parse_header, parse_super, Txn, MAX_EXTENTS};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -82,6 +82,10 @@ pub enum Error {
     /// Opening with these drives would leave more of the pool's drives
     /// without their data than its parity covers. Nothing is changed.
     TooFewDrives,
+    /// The slab cannot go where it was asked to: not a data chunk's,
+    /// or the drive is not there and whole, has no free slab, or
+    /// already holds a slab of the chunk.
+    CannotMove,
 }
 
 /// Blocks put right, by what was wrong with them.
@@ -1147,6 +1151,60 @@ impl<D: Dev> Array<D> {
 
     // ---- maintenance ----
 
+    /// Moves one slab of a chunk to a free slab on drive `to`: the
+    /// primitive under adding, removing and rebalancing drives. Returns
+    /// the stripes copied.
+    ///
+    /// The new slab is written in full, from stripes read and verified
+    /// through the chunk as it is (so the old slab's drive may be gone
+    /// or failing), and made durable. Only then does the pool map name
+    /// it. A power cut before that leaves the old map and an unused
+    /// slab; after it, the move is done.
+    pub fn move_slab(&mut self, chunk: ChunkId, member: usize, to: DriveId) -> Result<u64, Error> {
+        self.checkpoint()?;
+        let c = self.pool.chunks.get(chunk as usize).cloned();
+        let Some((c, sh)) = c.and_then(|c| Shape::of(&c).map(|sh| (c, sh))) else {
+            return Err(Error::CannotMove);
+        };
+        let new = self.pool.move_target(chunk, member, to).map_err(|_| Error::CannotMove)?;
+        let Some(dev) = self.readable(to) else {
+            return Err(Error::CannotMove);
+        };
+        // Whatever the slab held before must not pass for checksums or
+        // a bitmap.
+        let head = vec![0u8; (SLAB_HEADER + CSUM_REGION) as usize];
+        dev.write(slab_offset(new), &head).map_err(|_| Error::Io)?;
+
+        let mut there = c.clone();
+        there.members[member] = new;
+        let mut moved = 0;
+        for s in self.written_stripes(chunk) {
+            let st = self.load(&c, &sh, s)?;
+            let mut units = vec![false; sh.width];
+            units[sh.slot(s, member)] = true;
+            // The slab holds its own unit's checksums and a copy of
+            // those of the next two members.
+            let mut csums = vec![false; sh.width];
+            for k in 0..sh.csum_copies() {
+                csums[sh.slot(s, (member + k) % sh.width)] = true;
+            }
+            self.store(&there, &sh, s, &st, &units, &csums, 0..BPU, None);
+            moved += 1;
+        }
+        let bitmap = self.bitmap_block(chunk);
+        self.put(None, to, bitmap_offset(new), &bitmap);
+        for dev in self.devs.iter().flatten() {
+            dev.flush().map_err(|_| Error::Io)?;
+        }
+
+        let (old, _) = self.pool.move_member(chunk, member, to).map_err(|_| Error::CannotMove)?;
+        self.write_map()?;
+        // The old slab is free now; its bitmap must not speak for
+        // whichever chunk takes it next.
+        self.put(None, old.drive, bitmap_offset(old), &vec![0u8; B]);
+        Ok(moved)
+    }
+
     fn written_stripes(&self, chunk: ChunkId) -> Vec<u64> {
         (0..units_per_slab()).filter(|&s| self.is_written(chunk, s)).collect()
     }
@@ -1653,6 +1711,31 @@ mod tests {
         assert!(matches!(Array::<Arc<MemDev>>::assemble(vec![]), Err(Error::NotAPool)));
     }
 
+    /// Six drives of three slabs with chunks only four wide, and only
+    /// `chunks` of them: room to move slabs about.
+    fn roomy(chunks: usize) -> (Array<Arc<MemDev>>, Devs) {
+        let devs: Devs = (0..6).map(|_| Arc::new(MemDev::new(drive_bytes(3)))).collect();
+        let sizes = vec![drive_bytes(3); 6];
+        let mut pool =
+            Pool::new(Policy { parity: 2, max_width: 4 }, &sizes).unwrap().with_id(0xF00D);
+        pool.alloc_log(1).unwrap();
+        for _ in 0..chunks {
+            pool.alloc_chunk().unwrap();
+        }
+        (Array::create(pool, devs.clone()).unwrap(), devs)
+    }
+
+    /// A drive with a free slab that holds no slab of `chunk`.
+    fn elsewhere(a: &Array<Arc<MemDev>>, chunk: ChunkId) -> DriveId {
+        let c = &a.pool().chunks[chunk as usize];
+        a.pool()
+            .drives
+            .iter()
+            .find(|d| d.free_slabs() > 0 && c.members.iter().all(|m| m.drive != d.id))
+            .expect("room elsewhere")
+            .id
+    }
+
     #[test]
     fn discard_forgets_whole_stripes_only() {
         let (mut a, devs) = make(2, &[2, 2, 2, 2]);
@@ -1709,6 +1792,78 @@ mod tests {
         model.check(&mut b);
         let report = a.scrub();
         assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+    }
+
+    #[test]
+    fn a_slab_moves_and_the_chunk_is_as_good_as_before() {
+        let (mut a, devs) = roomy(2);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(43), 80);
+        let chunk = dc(&a, 0);
+        let old = a.pool().chunks[chunk as usize].members[1];
+        let to = elsewhere(&a, chunk);
+        let free = a.pool().drives[old.drive as usize].free_slabs();
+        assert!(a.move_slab(chunk, 1, to).unwrap() > 0);
+        let new = a.pool().chunks[chunk as usize].members[1];
+        assert_eq!(new.drive, to);
+        // The new slab can speak for the chunk on its own.
+        let mut blk = vec![0u8; B];
+        devs[to as usize].read(bitmap_offset(new), &mut blk).unwrap();
+        assert!(blk == a.bitmap_block(chunk), "the new slab's bitmap");
+        devs[old.drive as usize].read(bitmap_offset(old), &mut blk).unwrap();
+        assert!(blk.iter().all(|&b| b == 0), "the old slab's bitmap is gone");
+        assert_eq!(a.pool().drives[old.drive as usize].free_slabs(), free + 1);
+        model.check(&mut a);
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        assert_eq!(a.stats, Stats::default());
+        // More writes, then any two drives may go.
+        scribble(&mut a, &mut model, &mut Rng::new(44), 40);
+        a.flush().unwrap();
+        for x in 0..6 {
+            for y in x..6 {
+                let (mut b, _) = fork(&a, &devs);
+                assert_eq!(b.pool().chunks[chunk as usize].members[1], new, "the map is on disk");
+                b.fail_drive(x);
+                b.fail_drive(y);
+                model.check(&mut b);
+            }
+        }
+        // And back again, onto the slab it left.
+        a.move_slab(chunk, 1, old.drive).unwrap();
+        assert_eq!(a.pool().chunks[chunk as usize].members[1], old);
+        model.check(&mut a);
+        assert_eq!(a.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn a_slab_moves_off_a_drive_that_is_gone() {
+        let (mut a, _devs) = roomy(1);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(45), 60);
+        let chunk = dc(&a, 0);
+        let members = a.pool().chunks[chunk as usize].members.clone();
+        let to = elsewhere(&a, chunk);
+        a.fail_drive(members[2].drive);
+        a.move_slab(chunk, 2, to).unwrap();
+        // Whole again: two more of its drives may go.
+        a.fail_drive(members[0].drive);
+        a.fail_drive(members[3].drive);
+        model.check(&mut a);
+    }
+
+    #[test]
+    fn a_slab_does_not_move_where_it_cannot() {
+        let (mut a, _devs) = roomy(2);
+        let chunk = dc(&a, 0);
+        let members = a.pool().chunks[chunk as usize].members.clone();
+        assert_eq!(a.move_slab(chunk, 0, members[1].drive), Err(Error::CannotMove));
+        assert_eq!(a.move_slab(0, 0, 5), Err(Error::CannotMove), "the log's slabs do not move yet");
+        assert_eq!(a.move_slab(chunk, 9, 5), Err(Error::CannotMove));
+        let to = elsewhere(&a, chunk);
+        a.fail_drive(to);
+        assert_eq!(a.move_slab(chunk, 0, to), Err(Error::CannotMove));
+        assert_eq!(a.pool().chunks[chunk as usize].members, members);
     }
 
     #[test]

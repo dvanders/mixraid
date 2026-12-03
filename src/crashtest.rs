@@ -83,6 +83,17 @@ impl Run {
     }
 }
 
+/// The same drives with chunks only four wide: drive 4 keeps two free
+/// slabs, and no chunk has a slab there.
+fn roomy_pool() -> Pool {
+    let sizes: Vec<u64> = DRIVES.iter().map(|n| n * SLAB + RESERVED_HEAD + RESERVED_TAIL).collect();
+    let policy = Policy { max_width: 4, ..Policy::default() };
+    let mut pool = Pool::new(policy, &sizes).unwrap().with_id(0xC0FFEE);
+    pool.alloc_log(1).unwrap();
+    pool.fill();
+    pool
+}
+
 /// Runs the workload with the power cut at drive operation `cut`.
 fn run(seed: u64, cut: Option<i64>, gone: &[DriveId]) -> Run {
     run_on(pool(), seed, cut, gone)
@@ -350,6 +361,57 @@ fn power_cut_during_a_rebuild() {
         if !lost_power {
             eprintln!("rebuild: {cut} cut points, every third tried");
             assert!(cut > 50);
+            return;
+        }
+        cut += 3;
+    }
+}
+
+#[test]
+fn power_cut_during_a_slab_move() {
+    // The workload, then a slab of chunk 1 moved to drive 4, with the
+    // power cut at every third operation of the move.
+    let base = run_on(roomy_pool(), 9, None, &[]);
+    let chunk = 1;
+    let from = roomy_pool().chunks[chunk as usize].members[0];
+    let mut cut = 1;
+    let (mut before, mut after) = (0, 0);
+    loop {
+        let fuse = Fuse::new();
+        let devs: Devs = base.devs.iter().map(|d| Arc::new(d.fork_on(fuse.clone()))).collect();
+        let mut a = Array::assemble(devs.clone()).unwrap();
+        fuse.arm(cut);
+        let _ = a.move_slab(chunk, 0, 4);
+        drop(a);
+        let lost_power = fuse.tripped();
+        fuse.disarm();
+        if lost_power {
+            for (i, d) in devs.iter().enumerate() {
+                d.crash(cut as u64 * 211 + i as u64);
+            }
+        }
+
+        let what = format!("move cut at {cut}");
+        let mut a = Array::assemble(devs.clone()).expect("the array opens after a power cut");
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        // Either map is whole: the slab is where it was, or it has moved.
+        let now = a.pool().chunks[chunk as usize].members[0];
+        if now == from {
+            before += 1;
+            a.move_slab(chunk, 0, 4).unwrap();
+            verify(&mut a, &base, &what);
+            clean(&mut a, &what);
+        } else {
+            after += 1;
+        }
+        assert_eq!(a.pool().chunks[chunk as usize].members[0].drive, 4);
+        a.fail_drive(1);
+        a.fail_drive(2);
+        verify(&mut a, &base, &format!("{what}, then drives 1 and 2 lost"));
+        if !lost_power {
+            eprintln!("move: {cut} cut points, every third tried; {before} left it, {after} moved it");
+            assert!(before > 5 && after > 0);
             return;
         }
         cut += 3;
