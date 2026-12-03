@@ -6,6 +6,7 @@
 
 pub mod alloc;
 pub mod crc;
+pub mod dev;
 pub mod geom;
 pub mod layout;
 pub mod parity;
