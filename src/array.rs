@@ -89,6 +89,9 @@ pub enum Error {
     /// The drive cannot join the pool: too small for a slab, or the
     /// pool has as many drives as it can name.
     CannotAdd,
+    /// The pool uses a format feature this build does not know. Nothing
+    /// is changed.
+    TooNew,
 }
 
 /// Blocks put right, by what was wrong with them.
@@ -309,10 +312,15 @@ impl<D: Dev> Array<D> {
         let mut blk = vec![0u8; B];
         let mut found: Vec<(Superblock, D)> = Vec::new();
         for dev in devs {
+            let mut too_new = false;
             let sb = [0, tail_super(dev.size())].into_iter().find_map(|off| {
                 dev.read(off, &mut blk).ok()?;
+                too_new |= crate::meta::too_new(&blk);
                 Superblock::parse(&blk)
             });
+            if too_new {
+                return Err(Error::TooNew);
+            }
             if let Some(sb) = sb {
                 found.push((sb, dev));
             }
@@ -328,6 +336,9 @@ impl<D: Dev> Array<D> {
             for area in MAP_AREAS {
                 if dev.read(area, &mut blk).is_err() {
                     continue;
+                }
+                if crate::meta::too_new(&blk) {
+                    return Err(Error::TooNew);
                 }
                 let Some(header) = MapHeader::parse(&blk) else { continue };
                 if header.pool != id

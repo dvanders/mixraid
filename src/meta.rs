@@ -16,6 +16,13 @@ const B: usize = BLOCK as usize;
 const MAGIC_SUPER: u64 = 0x3142_5553_5258_494d; // "MIXRSUB1"
 const MAGIC_MAP: u64 = 0x3150_414d_5258_494d; // "MIXRMAP1"
 
+/// Format features a pool may use that an older mixraid must not
+/// touch. They are bits in every superblock and map header; a pool
+/// with a bit this build does not know is refused, unharmed. None yet.
+pub const KNOWN_INCOMPAT: u64 = 0;
+/// The features this build gives the pools it writes.
+const INCOMPAT: u64 = 0;
+
 /// Where the two map areas start on a drive, and how big one may be.
 pub const MAP_AREAS: [u64; 2] = [1 << 20, 32 << 20];
 pub const MAP_AREA_BYTES: u64 = 31 << 20;
@@ -54,6 +61,7 @@ impl Superblock {
         b[8..16].copy_from_slice(&self.pool.to_le_bytes());
         b[16..24].copy_from_slice(&self.uuid.to_le_bytes());
         b[24..26].copy_from_slice(&self.index.to_le_bytes());
+        b[32..40].copy_from_slice(&INCOMPAT.to_le_bytes());
         seal(&mut b);
         b
     }
@@ -63,6 +71,18 @@ impl Superblock {
         (sealed(b) && r.u64()? == MAGIC_SUPER)
             .then(|| Some(Superblock { pool: r.u64()?, uuid: r.u64()?, index: r.u16()? }))?
     }
+}
+
+/// Whether `b` is a superblock or a map header of a format this build
+/// does not know.
+pub fn too_new(b: &[u8]) -> bool {
+    let magic = b.get(0..8).map(|m| u64::from_le_bytes(m.try_into().unwrap()));
+    let at = match magic {
+        Some(MAGIC_SUPER) => 32,
+        Some(MAGIC_MAP) => 32,
+        _ => return false,
+    };
+    sealed(b) && u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) & !KNOWN_INCOMPAT != 0
 }
 
 struct Reader<'a> {
@@ -123,6 +143,7 @@ pub fn encode_map(pool: &Pool) -> Vec<u8> {
     out[16..24].copy_from_slice(&pool.generation.to_le_bytes());
     out[24..28].copy_from_slice(&(len as u32).to_le_bytes());
     out[28..32].copy_from_slice(&crc32c(&body).to_le_bytes());
+    out[32..40].copy_from_slice(&INCOMPAT.to_le_bytes());
     seal(&mut out);
     out.extend(body);
     assert!(out.len() as u64 <= MAP_AREA_BYTES, "the pool map has outgrown its area");
@@ -208,6 +229,21 @@ mod tests {
         bad[17] ^= 1;
         assert_eq!(Superblock::parse(&bad), None);
         assert_eq!(Superblock::parse(&[0u8; B]), None);
+    }
+
+    #[test]
+    fn unknown_features_are_noticed() {
+        let sb = Superblock { pool: 1, uuid: 2, index: 3 }.encode();
+        let map = encode_map(&pool());
+        for good in [&sb[..], &map[..B]] {
+            assert!(!too_new(good));
+            let mut b = good.to_vec();
+            b[33] |= 0x80;
+            seal(&mut b);
+            assert!(too_new(&b));
+        }
+        assert!(!too_new(&[0u8; B]));
+        assert!(!too_new(&[]));
     }
 
     #[test]
