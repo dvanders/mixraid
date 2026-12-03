@@ -9,6 +9,7 @@ pub mod crc;
 pub mod dev;
 pub mod geom;
 pub mod layout;
+pub mod log;
 pub mod parity;
 pub mod size;
 #[cfg(test)]
