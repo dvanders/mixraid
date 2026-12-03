@@ -1,0 +1,1655 @@
+//! The stripe engine: reads and writes of the block device turned into
+//! verified reads and parity-consistent writes on the drives.
+//!
+//! A write to part of a stripe is a transaction: the stripe's new
+//! units, their checksum blocks and, the first time, the chunk's
+//! written-stripe bitmap. It is appended to the write-ahead log on three
+//! drives and flushed there before any of it is written in place, so a
+//! power cut leaves either the whole update or none of it.
+//!
+//! A write of a whole stripe does not send its data through the log. It
+//! logs an intent, and once that is durable writes the stripe in place.
+//! If the power goes meanwhile, replay settles the stripe: whatever mix
+//! of old and new blocks the drives hold becomes its content, with
+//! parity and checksums to match. That is allowed because, as on any
+//! disk with a write cache, a write is only promised to survive once a
+//! later `flush` has returned. Until the next checkpoint such a stripe
+//! is unsettled, and two things force a checkpoint first: a flush, and a
+//! logged write to that stripe. Otherwise replaying an older record
+//! could undo newer data that was only ever written in place.
+//!
+//! Logged writes are not synced one by one either. A record goes to the
+//! log's three copies and the write is acknowledged; its blocks wait in
+//! memory, where every read of the drives finds them. The log is synced
+//! and the waiting blocks written in place when a flush asks, when
+//! enough has gathered, or before anything is written in place directly
+//! (a whole stripe, a repair): nothing reaches its place on a drive
+//! before the record that describes it is durable. A power cut loses
+//! the records that were not synced, always from some point onwards,
+//! which is again what a write cache is allowed to lose.
+//!
+//! Repairs are written in place without the log: they only put back
+//! what the stripe already said.
+//!
+//! The array describes itself on its drives (`meta`): it is put back
+//! together from whichever of them are handed over, in any order. A
+//! drive that is absent is marked missing in the pool map before any
+//! write goes on without it, so that if it turns up later it is known
+//! to be stale. A replacement is marked as rebuilding until it is whole,
+//! and a rebuild cut short starts again.
+//!
+//! Not here yet: dropping a drive that fails writes, adding and removing
+//! drives, and the cheaper intent-only log record for whole-stripe
+//! writes (every write is logged in full).
+
+use crate::alloc::{
+    drive_uuid, Chunk, ChunkId, ChunkKind, DriveId, DriveState, Pool, LOG_COPIES,
+};
+use crate::crc::crc32c;
+use crate::dev::Dev;
+use crate::geom::{
+    bitmap_offset, csum_place, slab_offset, unit_offset, AddrMap, Shape, BLOCKS_PER_UNIT,
+};
+use crate::layout::{units_per_slab, BLOCK, SLAB, STRIPE_UNIT};
+use crate::log::{encode_super, parse_header, parse_super, Txn, MAX_EXTENTS};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use crate::meta::{encode_map, map_area, tail_super, MapHeader, Superblock, MAP_AREAS};
+use crate::parity;
+
+const B: usize = BLOCK as usize;
+const SU: usize = STRIPE_UNIT as usize;
+const BPU: usize = BLOCKS_PER_UNIT;
+
+type Csums = [u32; BPU];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Offset or length is not a whole number of blocks.
+    Unaligned,
+    OutOfRange,
+    /// More of this stripe is gone than its parity can restore.
+    DataLoss { chunk: ChunkId, stripe: u64 },
+    /// The log could not be written or read: the write is not
+    /// acknowledged, or the array cannot be opened.
+    Io,
+    /// The pool has no log chunk.
+    NoLog,
+    /// None of the drives carries a pool.
+    NotAPool,
+    /// The drives belong to more than one pool.
+    MixedPools,
+    /// Opening with these drives would leave more of the pool's drives
+    /// without their data than its parity covers. Nothing is changed.
+    TooFewDrives,
+}
+
+/// Blocks put right, by what was wrong with them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Data blocks that were unreadable or failed their checksum.
+    pub data_repaired: u64,
+    /// The same for parity blocks.
+    pub parity_repaired: u64,
+    /// Blocks that were right while a copy of their checksum was not.
+    pub csum_repaired: u64,
+    /// Stripes whose parity passed its checksum but did not match the
+    /// data, found by scrub.
+    pub parity_rewritten: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrubReport {
+    pub stripes: u64,
+    pub repaired: Stats,
+    pub lost: Vec<(ChunkId, u64)>,
+}
+
+/// What a block's checksum should be, from the copies that could be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// No copy was readable: the block cannot be checked.
+    Unknown,
+    Known(u32),
+    /// Two copies disagree and nothing breaks the tie.
+    Either(u32, u32),
+}
+
+impl Expect {
+    /// `own` is the copy on the block's own drive, `off` the copies on
+    /// other drives. The other drives decide where they can: a drive that
+    /// lost a write still has the old block and its old checksum, and
+    /// they agree with each other.
+    fn from(own: Option<u32>, off: &[u32]) -> Expect {
+        match *off {
+            [] => own.map_or(Expect::Unknown, Expect::Known),
+            [a] => Expect::Known(a),
+            [a, b] if a == b => Expect::Known(a),
+            [a, b] => match own {
+                Some(o) if o == a || o == b => Expect::Known(o),
+                _ => Expect::Either(a, b),
+            },
+            _ => unreachable!("at most two copies on other drives"),
+        }
+    }
+
+    fn accepts(&self, crc: u32) -> bool {
+        match *self {
+            Expect::Unknown => true,
+            Expect::Known(a) => crc == a,
+            Expect::Either(a, b) => crc == a || crc == b,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Good,
+    /// Read, but its checksum does not match.
+    Suspect,
+    /// Not readable: the drive is gone or the sector is bad.
+    Missing,
+}
+
+/// Bytes of logged writes that may wait before the log is synced
+/// unasked.
+const WAITING_LIMIT: usize = 16 << 20;
+
+/// A transaction, the whole-stripe writes its intents announce, and the
+/// stripes its logged writes touch.
+type Group = (Txn, Vec<Whole>, Vec<(ChunkId, u64)>);
+
+/// A whole-stripe write waiting for its intent to be durable.
+struct Whole {
+    c: Chunk,
+    sh: Shape,
+    s: u64,
+    st: Stripe,
+}
+
+/// One stripe in memory: a unit per slot, data first, then P, then Q.
+struct Stripe {
+    units: Vec<Vec<u8>>,
+}
+
+impl Stripe {
+    fn zeroed(width: usize) -> Stripe {
+        Stripe { units: vec![vec![0u8; SU]; width] }
+    }
+
+    fn compute_parity(&mut self, sh: &Shape) {
+        let (data, par) = self.units.split_at_mut(sh.data());
+        let data: Vec<&[u8]> = data.iter().map(|u| &u[..]).collect();
+        match par {
+            [p] => parity::compute(&data, p, None),
+            [p, q] => parity::compute(&data, p, Some(q)),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn csums_of(unit: &[u8]) -> Csums {
+    std::array::from_fn(|b| crc32c(&unit[b * B..(b + 1) * B]))
+}
+
+/// What each block of a unit should hash to, given the copies of its
+/// checksums.
+fn expected(copies: &[Option<Csums>]) -> [Expect; BPU] {
+    std::array::from_fn(|b| {
+        let off: Vec<u32> = copies[1..].iter().flatten().map(|v| v[b]).collect();
+        Expect::from(copies[0].map(|v| v[b]), &off)
+    })
+}
+
+pub struct Array<D: Dev> {
+    pool: Pool,
+    /// By drive id; `None` is a drive that is gone.
+    devs: Vec<Option<D>>,
+    map: AddrMap,
+    /// By chunk id: one bit per stripe, set once the stripe is written.
+    /// An unwritten stripe reads as zeros whatever is on the drives.
+    written: Vec<Vec<u64>>,
+    /// The pool map in memory is newer than the one on the drives.
+    map_stale: bool,
+    /// Stripes written whole, in place, since the last checkpoint.
+    unsettled: HashSet<(ChunkId, u64)>,
+    /// Stripes with logged writes since the last checkpoint. Replay
+    /// would write those records over anything put in place later, so
+    /// until then such a stripe is not written whole in place.
+    in_log: HashSet<(ChunkId, u64)>,
+    /// Checksum blocks as the transactions being put together will leave
+    /// them, by drive and offset: a later stripe of the same request
+    /// must build on an earlier one's entries, not on the drive's.
+    csum_pending: RefCell<HashMap<(DriveId, u64), Vec<u8>>>,
+    /// Logged transactions not yet written in place, oldest first, and
+    /// the newest image of each of their blocks by drive and offset.
+    waiting: Vec<Txn>,
+    waiting_blocks: HashMap<(DriveId, u64), Vec<u8>>,
+    waiting_bytes: usize,
+    log: LogPos,
+    pub stats: Stats,
+    /// Times the log filled and was started again.
+    pub log_resets: u64,
+}
+
+/// Where the log stands. The log area is the log chunks' slabs end to
+/// end, in blocks; block 0 is the super block.
+struct LogPos {
+    chunks: Vec<ChunkId>,
+    /// Blocks of the area in use; a record never crosses this.
+    limit: u64,
+    /// Where the next record goes.
+    head: u64,
+    /// Its sequence number.
+    seq: u64,
+}
+
+const SLAB_BLOCKS: u64 = SLAB / BLOCK;
+const BITMAP_WORDS: usize = units_per_slab().div_ceil(64) as usize;
+
+impl<D: Dev> Array<D> {
+    fn bare(pool: Pool, devs: Vec<Option<D>>) -> Result<Array<D>, Error> {
+        assert_eq!(devs.len(), pool.drives.len());
+        let chunks: Vec<ChunkId> =
+            pool.chunks.iter().filter(|c| c.kind == ChunkKind::Log).map(|c| c.id).collect();
+        if chunks.is_empty() {
+            return Err(Error::NoLog);
+        }
+        let log = LogPos { limit: chunks.len() as u64 * SLAB_BLOCKS, chunks, head: 1, seq: 1 };
+        let written = vec![vec![0u64; BITMAP_WORDS]; pool.chunks.len()];
+        let map = AddrMap::new(&pool);
+        Ok(Array {
+            pool,
+            devs,
+            map,
+            written,
+            map_stale: false,
+            unsettled: HashSet::new(),
+            in_log: HashSet::new(),
+            csum_pending: RefCell::new(HashMap::new()),
+            waiting: Vec::new(),
+            waiting_blocks: HashMap::new(),
+            waiting_bytes: 0,
+            log,
+            stats: Stats::default(),
+            log_resets: 0,
+        })
+    }
+
+    /// A new, empty array on the pool's drives, in the pool's order.
+    /// Whatever an older pool left on them is ignored from now on.
+    pub fn create(pool: Pool, devs: Vec<D>) -> Result<Array<D>, Error> {
+        let mut a = Self::bare(pool, devs.into_iter().map(Some).collect())?;
+        for d in &a.pool.drives {
+            let dev = a.devs[d.id as usize].as_ref().expect("create is given every drive");
+            let sb = Superblock { pool: a.pool.id, uuid: d.uuid, index: d.id }.encode();
+            dev.write(0, &sb).map_err(|_| Error::Io)?;
+            dev.write(tail_super(dev.size()), &sb).map_err(|_| Error::Io)?;
+        }
+        a.write_map()?;
+        a.log_write(0, &encode_super(a.log.seq, a.pool.id))?;
+        a.log_flush()?;
+        Ok(a)
+    }
+
+    /// The array on these drives, in any order, as a power cut or a
+    /// clean stop left it. Drives that are not of the pool, or that the
+    /// pool had already given up, are left alone. Drives of the pool
+    /// that are not here are given up now.
+    pub fn assemble(devs: Vec<D>) -> Result<Array<D>, Error> {
+        let mut blk = vec![0u8; B];
+        let mut found: Vec<(Superblock, D)> = Vec::new();
+        for dev in devs {
+            let sb = [0, tail_super(dev.size())].into_iter().find_map(|off| {
+                dev.read(off, &mut blk).ok()?;
+                Superblock::parse(&blk)
+            });
+            if let Some(sb) = sb {
+                found.push((sb, dev));
+            }
+        }
+        let id = found.first().ok_or(Error::NotAPool)?.0.pool;
+        if found.iter().any(|(sb, _)| sb.pool != id) {
+            return Err(Error::MixedPools);
+        }
+
+        // The newest whole map on any drive.
+        let mut newest: Option<Pool> = None;
+        for (_, dev) in &found {
+            for area in MAP_AREAS {
+                if dev.read(area, &mut blk).is_err() {
+                    continue;
+                }
+                let Some(header) = MapHeader::parse(&blk) else { continue };
+                if header.pool != id
+                    || newest.as_ref().is_some_and(|p| p.generation >= header.generation)
+                {
+                    continue;
+                }
+                let mut body = vec![0u8; header.body_bytes()];
+                if dev.read(area + BLOCK, &mut body).is_ok() {
+                    newest = header.decode(&body).or(newest);
+                }
+            }
+        }
+        let mut pool = newest.ok_or(Error::NotAPool)?;
+
+        // Each drive goes to its place if the map still expects it.
+        let mut slots: Vec<Option<D>> = pool.drives.iter().map(|_| None).collect();
+        for (sb, dev) in found {
+            let i = sb.index as usize;
+            let expected = pool
+                .drives
+                .get(i)
+                .is_some_and(|d| d.uuid == sb.uuid && d.state != DriveState::Missing);
+            if expected && slots[i].is_none() {
+                slots[i] = Some(dev);
+            }
+        }
+        // Giving up a drive is for good. It is refused if that would
+        // leave more drives without their data than parity covers: the
+        // absent ones may only be unplugged, or these may be the stale
+        // ones.
+        let mut given_up = 0;
+        for (d, slot) in pool.drives.iter_mut().zip(&slots) {
+            if slot.is_none() && d.state != DriveState::Missing {
+                d.state = DriveState::Missing;
+                given_up += 1;
+            }
+        }
+        let without = pool.drives.iter().filter(|d| d.state != DriveState::Ok).count();
+        if given_up > 0 && without > pool.policy.parity as usize {
+            return Err(Error::TooFewDrives);
+        }
+
+        let mut a = Self::bare(pool, slots)?;
+        a.write_map()?;
+        let intents = a.replay()?;
+        a.load_bitmaps();
+        for (chunk, stripe) in intents {
+            a.settle(chunk, stripe);
+        }
+        a.checkpoint()?;
+        Ok(a)
+    }
+
+    /// Writes the pool map, as a new generation, to every drive that is
+    /// there.
+    fn write_map(&mut self) -> Result<(), Error> {
+        self.map_stale = true;
+        self.pool.generation += 1;
+        let bytes = encode_map(&self.pool);
+        let at = map_area(self.pool.generation);
+        let mut copies = 0;
+        for dev in self.devs.iter().flatten() {
+            dev.write(at, &bytes).map_err(|_| Error::Io)?;
+            copies += 1;
+        }
+        for dev in self.devs.iter().flatten() {
+            dev.flush().map_err(|_| Error::Io)?;
+        }
+        if copies == 0 {
+            return Err(Error::Io);
+        }
+        self.map_stale = false;
+        Ok(())
+    }
+
+    /// Uses only the first `bytes` of the log area, so that it fills and
+    /// starts again sooner.
+    pub fn set_log_limit(&mut self, bytes: u64) -> Result<(), Error> {
+        let limit = (bytes / BLOCK).min(self.log.chunks.len() as u64 * SLAB_BLOCKS);
+        assert!(limit >= 2);
+        if self.log.head > limit {
+            self.checkpoint()?;
+        }
+        self.log.limit = limit;
+        Ok(())
+    }
+
+    pub fn size(&self) -> u64 {
+        self.map.size()
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub fn map(&self) -> &AddrMap {
+        &self.map
+    }
+
+    /// Takes a drive out, as if it had died, and records that it is
+    /// gone. If that cannot be recorded now, no write is accepted until
+    /// it has been.
+    pub fn fail_drive(&mut self, drive: DriveId) -> Option<D> {
+        let dev = self.devs[drive as usize].take();
+        self.pool.drives[drive as usize].state = DriveState::Missing;
+        self.map_stale = true;
+        let _ = self.write_map();
+        // Unsettled stripes lean on every drive; settle them now.
+        let _ = self.checkpoint();
+        dev
+    }
+
+    /// A drive to read from: there, and holding all it should.
+    fn readable(&self, drive: DriveId) -> Option<&D> {
+        let d = drive as usize;
+        self.devs[d].as_ref().filter(|_| self.pool.drives[d].state == DriveState::Ok)
+    }
+
+    fn writable(&self, drive: DriveId) -> Option<&D> {
+        self.devs[drive as usize].as_ref()
+    }
+
+    fn is_written(&self, chunk: ChunkId, stripe: u64) -> bool {
+        self.written[chunk as usize][(stripe / 64) as usize] & (1 << (stripe % 64)) != 0
+    }
+
+    fn set_written(&mut self, chunk: ChunkId, stripe: u64) {
+        self.written[chunk as usize][(stripe / 64) as usize] |= 1 << (stripe % 64);
+    }
+
+    fn check(&self, off: u64, len: usize) -> Result<(), Error> {
+        if !off.is_multiple_of(BLOCK) || !len.is_multiple_of(B) {
+            return Err(Error::Unaligned);
+        }
+        if off.checked_add(len as u64).is_none_or(|end| end > self.size()) {
+            return Err(Error::OutOfRange);
+        }
+        Ok(())
+    }
+
+    // ---- the log ----
+
+    /// The pieces of the log area that `blocks` blocks from `at` fall
+    /// in: log chunk, block within its slabs, and byte range of the
+    /// caller's buffer.
+    fn log_pieces(&self, at: u64, blocks: u64) -> Vec<(ChunkId, u64, std::ops::Range<usize>)> {
+        let mut out = Vec::new();
+        let (mut at, mut left, mut done) = (at, blocks, 0usize);
+        while left > 0 {
+            let within = at % SLAB_BLOCKS;
+            let n = left.min(SLAB_BLOCKS - within);
+            let id = self.log.chunks[(at / SLAB_BLOCKS) as usize];
+            out.push((id, within, done..done + n as usize * B));
+            at += n;
+            left -= n;
+            done += n as usize * B;
+        }
+        out
+    }
+
+    /// Writes to every copy of the log whose drive is there. At least
+    /// one must be, and none may fail.
+    fn log_write(&self, at: u64, data: &[u8]) -> Result<(), Error> {
+        for (id, within, range) in self.log_pieces(at, (data.len() / B) as u64) {
+            let mut copies = 0;
+            for m in &self.pool.chunks[id as usize].members {
+                if let Some(dev) = self.writable(m.drive) {
+                    dev.write(slab_offset(*m) + within * BLOCK, &data[range.clone()])
+                        .map_err(|_| Error::Io)?;
+                    copies += 1;
+                }
+            }
+            if copies == 0 {
+                return Err(Error::Io);
+            }
+        }
+        Ok(())
+    }
+
+    fn log_flush(&self) -> Result<(), Error> {
+        for &id in &self.log.chunks {
+            for m in &self.pool.chunks[id as usize].members {
+                if let Some(dev) = self.writable(m.drive) {
+                    dev.flush().map_err(|_| Error::Io)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads from one copy of the log.
+    fn log_read(&self, copy: usize, at: u64, buf: &mut [u8]) -> bool {
+        self.log_pieces(at, (buf.len() / B) as u64).into_iter().all(|(id, within, range)| {
+            let m = self.pool.chunks[id as usize].members[copy];
+            self.readable(m.drive)
+                .is_some_and(|dev| dev.read(slab_offset(m) + within * BLOCK, &mut buf[range]).is_ok())
+        })
+    }
+
+    /// Does a transaction's writes in place, on the drives that are
+    /// there.
+    fn apply(&self, txn: &Txn) {
+        for e in &txn.extents {
+            if let Some(dev) = self.writable(e.drive) {
+                let _ = dev.write(e.off, &e.data);
+            }
+        }
+    }
+
+    /// Makes everything written in place durable, then starts the log
+    /// again from its first block.
+    fn checkpoint(&mut self) -> Result<(), Error> {
+        self.sync_log()?;
+        for dev in self.devs.iter().flatten() {
+            dev.flush().map_err(|_| Error::Io)?;
+        }
+        self.log_write(0, &encode_super(self.log.seq, self.pool.id))?;
+        self.log_flush()?;
+        self.log.head = 1;
+        self.log_resets += 1;
+        self.unsettled.clear();
+        self.in_log.clear();
+        Ok(())
+    }
+
+    /// Logs a transaction and lets its writes wait; then, once the log
+    /// is synced, does the whole-stripe writes its intents announce.
+    fn commit(&mut self, (txn, whole, stripes): Group) -> Result<(), Error> {
+        self.csum_pending.borrow_mut().clear();
+        if txn.is_empty() {
+            return Ok(());
+        }
+        if self.map_stale {
+            self.write_map()?;
+        }
+        let record = txn.encode(self.log.seq, self.pool.id);
+        let blocks = (record.len() / B) as u64;
+        assert!(blocks < self.log.limit, "the log is smaller than one record");
+        if self.log.head + blocks > self.log.limit {
+            self.checkpoint()?;
+        }
+        self.log_write(self.log.head, &record)?;
+        self.log.head += blocks;
+        self.log.seq += 1;
+        self.in_log.extend(stripes);
+        for e in &txn.extents {
+            for (i, blk) in e.data.chunks(B).enumerate() {
+                self.waiting_blocks.insert((e.drive, e.off + (i * B) as u64), blk.to_vec());
+            }
+            self.waiting_bytes += e.data.len();
+        }
+        self.waiting.push(txn);
+        if whole.is_empty() {
+            if self.waiting_bytes > WAITING_LIMIT {
+                self.sync_log()?;
+            }
+            return Ok(());
+        }
+        self.sync_log()?;
+        for w in whole {
+            let all = vec![true; w.sh.width];
+            self.store(&w.c, &w.sh, w.s, &w.st, &all, &all, 0..BPU, None);
+            self.unsettled.insert((w.c.id, w.s));
+            if !self.is_written(w.c.id, w.s) {
+                self.set_written(w.c.id, w.s);
+                let bitmap = self.bitmap_block(w.c.id);
+                for m in &w.c.members {
+                    self.put(None, m.drive, bitmap_offset(*m), &bitmap);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the log durable and writes in place what was waiting on
+    /// that. Must come before anything is written in place directly.
+    fn sync_log(&mut self) -> Result<(), Error> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        self.log_flush()?;
+        for txn in std::mem::take(&mut self.waiting) {
+            self.apply(&txn);
+        }
+        self.waiting_blocks.clear();
+        self.waiting_bytes = 0;
+        Ok(())
+    }
+
+    /// A drive read that sees the writes still waiting for the log.
+    fn rd(&self, drive: DriveId, dev: &D, off: u64, buf: &mut [u8]) -> Result<(), crate::dev::IoError> {
+        if self.waiting_blocks.is_empty() {
+            return dev.read(off, buf);
+        }
+        let at = |i: usize| (drive, off + (i * B) as u64);
+        let n = buf.len() / B;
+        if !(0..n).all(|i| self.waiting_blocks.contains_key(&at(i))) {
+            dev.read(off, buf)?;
+        }
+        for (i, blk) in buf.chunks_mut(B).enumerate() {
+            if let Some(w) = self.waiting_blocks.get(&at(i)) {
+                blk.copy_from_slice(w);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes every acknowledged write durable.
+    pub fn flush(&mut self) -> Result<(), Error> {
+        self.sync_log()?;
+        if self.unsettled.is_empty() {
+            return Ok(());
+        }
+        self.checkpoint()
+    }
+
+    /// Does again every logged write in the log, in order, and returns
+    /// the stripes its intents name, to be settled once the bitmaps are
+    /// read. A record that reached any copy whole is replayed.
+    fn replay(&mut self) -> Result<Vec<(ChunkId, u64)>, Error> {
+        let mut blk = vec![0u8; B];
+        let tail = (0..LOG_COPIES)
+            .filter_map(|copy| {
+                self.log_read(copy, 0, &mut blk).then(|| parse_super(&blk, self.pool.id))?
+            })
+            .max()
+            .ok_or(Error::Io)?;
+        let area = self.log.chunks.len() as u64 * SLAB_BLOCKS;
+        self.log.seq = tail;
+        let mut intents: Vec<(ChunkId, u64)> = Vec::new();
+        let mut at = 1;
+        'records: while at < area {
+            for copy in 0..LOG_COPIES {
+                if !self.log_read(copy, at, &mut blk) {
+                    continue;
+                }
+                let Some(header) = parse_header(&blk, self.pool.id) else { continue };
+                let blocks = header.payload_blocks as u64;
+                if header.seq != self.log.seq || at + 1 + blocks > area {
+                    continue;
+                }
+                let mut payload = vec![0u8; blocks as usize * B];
+                if !self.log_read(copy, at + 1, &mut payload) {
+                    continue;
+                }
+                let Some(txn) = header.decode(&payload) else { continue };
+                self.apply(&txn);
+                for i in txn.intents {
+                    if !intents.contains(&i) {
+                        intents.push(i);
+                    }
+                }
+                at += 1 + blocks;
+                self.log.seq += 1;
+                continue 'records;
+            }
+            break;
+        }
+        self.log.head = at;
+        Ok(intents)
+    }
+
+    /// Makes a stripe that may be half written consistent: its data as
+    /// the drives hold it, parity and checksums to match. A data block
+    /// that cannot be read becomes zeros.
+    fn settle(&mut self, chunk: ChunkId, stripe: u64) {
+        let Some(c) = self.pool.chunks.get(chunk as usize).cloned() else { return };
+        let Some(sh) = Shape::of(&c) else { return };
+        if stripe >= units_per_slab() {
+            return;
+        }
+        let mut st = Stripe::zeroed(sh.width);
+        for slot in 0..sh.data() {
+            let at = c.members[sh.member(stripe, slot)];
+            let Some(dev) = self.readable(at.drive) else { continue };
+            let off = unit_offset(at, stripe);
+            let unit = &mut st.units[slot];
+            if self.rd(at.drive, dev, off, unit).is_err() {
+                for (b, blk) in unit.chunks_mut(B).enumerate() {
+                    if self.rd(at.drive, dev, off + (b * B) as u64, blk).is_err() {
+                        blk.fill(0);
+                    }
+                }
+            }
+        }
+        st.compute_parity(&sh);
+        let all = vec![true; sh.width];
+        self.store(&c, &sh, stripe, &st, &all, &all, 0..BPU, None);
+        self.set_written(chunk, stripe);
+        let bitmap = self.bitmap_block(chunk);
+        for m in &c.members {
+            self.put(None, m.drive, bitmap_offset(*m), &bitmap);
+        }
+    }
+
+    // ---- which stripes are written ----
+
+    /// A chunk's bitmap block.
+    fn bitmap_block(&self, chunk: ChunkId) -> Vec<u8> {
+        let mut blk = vec![0u8; B];
+        for (i, w) in self.written[chunk as usize].iter().enumerate() {
+            blk[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        blk[B - 12..B - 4].copy_from_slice(&self.pool.id.to_le_bytes());
+        let crc = crc32c(&blk[..B - 4]);
+        blk[B - 4..].copy_from_slice(&crc.to_le_bytes());
+        blk
+    }
+
+    /// Reads every data chunk's bitmap from the first member that has a
+    /// good copy. A chunk with none has never been written.
+    fn load_bitmaps(&mut self) {
+        let mut blk = vec![0u8; B];
+        for id in self.data_chunks() {
+            for m in self.pool.chunks[id as usize].members.clone() {
+                let Some(dev) = self.readable(m.drive) else { continue };
+                if dev.read(bitmap_offset(m), &mut blk).is_err()
+                    || blk[B - 4..] != crc32c(&blk[..B - 4]).to_le_bytes()
+                    || blk[B - 12..B - 4] != self.pool.id.to_le_bytes()
+                {
+                    continue;
+                }
+                for (i, w) in self.written[id as usize].iter_mut().enumerate() {
+                    *w = u64::from_le_bytes(blk[i * 8..i * 8 + 8].try_into().unwrap());
+                }
+                break;
+            }
+        }
+    }
+
+    /// One drive write: into the transaction if there is one, else in
+    /// place now. Nothing for a drive that is gone.
+    fn put(&self, txn: Option<&mut Txn>, drive: DriveId, off: u64, data: &[u8]) {
+        let Some(dev) = self.writable(drive) else { return };
+        match txn {
+            Some(t) => t.put(drive, off, data),
+            None => {
+                debug_assert!(self.waiting.is_empty(), "written in place ahead of the log");
+                let _ = dev.write(off, data);
+            }
+        }
+    }
+
+    // ---- checksums ----
+
+    fn read_csum_copy(&self, c: &Chunk, sh: &Shape, member: usize, s: u64, copy: usize) -> Option<Csums> {
+        let holder = c.members[sh.csum_holder(member, copy)];
+        let (off, range) = csum_place(holder, copy, s);
+        let mut blk = [0u8; B];
+        self.rd(holder.drive, self.readable(holder.drive)?, off, &mut blk).ok()?;
+        let bytes = &blk[range];
+        Some(std::array::from_fn(|b| u32::from_le_bytes(bytes[b * 4..b * 4 + 4].try_into().unwrap())))
+    }
+
+    /// Every copy of a member's checksums for a stripe, own copy first.
+    fn csum_copies(&self, c: &Chunk, sh: &Shape, member: usize, s: u64) -> Vec<Option<Csums>> {
+        (0..sh.csum_copies()).map(|k| self.read_csum_copy(c, sh, member, s, k)).collect()
+    }
+
+    /// Writes a unit's checksums to every copy whose drive is there.
+    fn write_csums(
+        &self,
+        c: &Chunk,
+        sh: &Shape,
+        member: usize,
+        s: u64,
+        vals: &Csums,
+        mut txn: Option<&mut Txn>,
+    ) {
+        for copy in 0..sh.csum_copies() {
+            let holder = c.members[sh.csum_holder(member, copy)];
+            let Some(dev) = self.writable(holder.drive) else { continue };
+            let (off, range) = csum_place(holder, copy, s);
+            let mut blk = [0u8; B];
+            let key = (holder.drive, off);
+            let pending = txn.as_ref().and_then(|_| self.csum_pending.borrow().get(&key).cloned());
+            if let Some(pending) = pending {
+                blk.copy_from_slice(&pending);
+            } else if self.rd(holder.drive, dev, off, &mut blk).is_err() {
+                // An unreadable checksum block is rewritten with only
+                // this unit's entries; its other units then lean on
+                // their other copies until scrub rewrites them.
+                blk.fill(0);
+            }
+            for (b, v) in vals.iter().enumerate() {
+                blk[range.start + b * 4..range.start + b * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            if txn.is_some() {
+                self.csum_pending.borrow_mut().insert(key, blk.to_vec());
+            }
+            self.put(txn.as_deref_mut(), holder.drive, off, &blk);
+        }
+    }
+
+    // ---- stripes ----
+
+    /// Writes the chosen units of a stripe, and the chosen units'
+    /// checksums, to the drives that are there.
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        &self,
+        c: &Chunk,
+        sh: &Shape,
+        s: u64,
+        st: &Stripe,
+        units: &[bool],
+        csums: &[bool],
+        rows: std::ops::Range<usize>,
+        mut txn: Option<&mut Txn>,
+    ) {
+        for slot in 0..sh.width {
+            let member = sh.member(s, slot);
+            let at = c.members[member];
+            if units[slot] {
+                let bytes = rows.start * B..rows.end * B;
+                let off = unit_offset(at, s) + bytes.start as u64;
+                self.put(txn.as_deref_mut(), at.drive, off, &st.units[slot][bytes]);
+            }
+            if csums[slot] {
+                self.write_csums(c, sh, member, s, &csums_of(&st.units[slot]), txn.as_deref_mut());
+            }
+        }
+    }
+
+    /// Reads a whole written stripe, verifies every block, restores what
+    /// is bad or missing from parity, and writes the repairs back.
+    fn load(&mut self, c: &Chunk, sh: &Shape, s: u64) -> Result<Stripe, Error> {
+        let w = sh.width;
+        let lost = Error::DataLoss { chunk: c.id, stripe: s };
+        let mut st = Stripe::zeroed(w);
+        let mut seen = vec![[Seen::Good; BPU]; w];
+        let mut expect = Vec::with_capacity(w);
+        let mut present = vec![false; w];
+        let mut fix_unit = vec![false; w];
+        let mut fix_csum = vec![false; w];
+        let mut stale_csums = 0;
+
+        for slot in 0..w {
+            let member = sh.member(s, slot);
+            let at = c.members[member];
+            let copies = self.csum_copies(c, sh, member, s);
+            expect.push(expected(&copies));
+            let Some(dev) = self.readable(at.drive) else {
+                seen[slot] = [Seen::Missing; BPU];
+                continue;
+            };
+            present[slot] = true;
+            let off = unit_offset(at, s);
+            let unit = &mut st.units[slot];
+            let whole = self.rd(at.drive, dev, off, unit).is_ok();
+            for b in 0..BPU {
+                let blk = &mut unit[b * B..(b + 1) * B];
+                // After a failed read, find which sectors are bad.
+                if !whole && self.rd(at.drive, dev, off + (b * B) as u64, blk).is_err() {
+                    blk.fill(0);
+                    seen[slot][b] = Seen::Missing;
+                    continue;
+                }
+                let crc = crc32c(blk);
+                if !expect[slot][b].accepts(crc) {
+                    seen[slot][b] = Seen::Suspect;
+                } else if copies.iter().flatten().any(|v| v[b] != crc) {
+                    // The block is right; a copy of its checksum is not.
+                    fix_csum[slot] = true;
+                    stale_csums += 1;
+                }
+            }
+        }
+        self.stats.csum_repaired += stale_csums;
+
+        for b in 0..BPU {
+            let range = b * B..(b + 1) * B;
+            let bad: Vec<usize> = (0..w).filter(|&slot| seen[slot][b] != Seen::Good).collect();
+            if bad.is_empty() {
+                continue;
+            }
+            let mut row: Vec<Option<Vec<u8>>> = (0..w)
+                .map(|slot| (seen[slot][b] == Seen::Good).then(|| st.units[slot][range.clone()].to_vec()))
+                .collect();
+            parity::recover(sh.data(), sh.parity, &mut row).map_err(|_| lost)?;
+            for slot in bad {
+                let restored = row[slot].take().unwrap();
+                let on_disk = &mut st.units[slot][range.clone()];
+                if seen[slot][b] == Seen::Suspect && *on_disk == restored[..] {
+                    // Parity vouches for the block: the checksum was wrong.
+                    fix_csum[slot] = true;
+                    self.stats.csum_repaired += 1;
+                    continue;
+                }
+                if !expect[slot][b].accepts(crc32c(&restored)) {
+                    return Err(lost);
+                }
+                on_disk.copy_from_slice(&restored);
+                if present[slot] {
+                    fix_unit[slot] = true;
+                    if slot < sh.data() {
+                        self.stats.data_repaired += 1;
+                    } else {
+                        self.stats.parity_repaired += 1;
+                    }
+                }
+            }
+        }
+        if fix_unit.iter().chain(&fix_csum).any(|&f| f) {
+            self.sync_log()?;
+            let csums: Vec<bool> = (0..w).map(|i| fix_unit[i] || fix_csum[i]).collect();
+            self.store(c, sh, s, &st, &fix_unit, &csums, 0..BPU, None);
+        }
+        Ok(st)
+    }
+
+    /// One data unit, if it can be read and passes its checksums.
+    fn read_unit(&self, c: &Chunk, sh: &Shape, s: u64, slot: usize) -> Option<Vec<u8>> {
+        let member = sh.member(s, slot);
+        let at = c.members[member];
+        let mut unit = vec![0u8; SU];
+        self.readable(at.drive)?.read(unit_offset(at, s), &mut unit).ok()?;
+        let expect = expected(&self.csum_copies(c, sh, member, s));
+        let sums = csums_of(&unit);
+        (0..BPU).all(|b| expect[b].accepts(sums[b])).then_some(unit)
+    }
+
+    fn chunk(&self, id: ChunkId) -> (Chunk, Shape) {
+        let c = self.pool.chunks[id as usize].clone();
+        let sh = Shape::of(&c).expect("the address map holds only data chunks");
+        (c, sh)
+    }
+
+    // ---- the block device ----
+
+    pub fn read(&mut self, mut off: u64, mut buf: &mut [u8]) -> Result<(), Error> {
+        self.check(off, buf.len())?;
+        while !buf.is_empty() {
+            let (id, coff) = self.map.locate(off).ok_or(Error::OutOfRange)?;
+            let (c, sh) = self.chunk(id);
+            let sb = sh.stripe_bytes();
+            let (s, within) = (coff / sb, (coff % sb) as usize);
+            let n = buf.len().min(sb as usize - within);
+            let (out, rest) = buf.split_at_mut(n);
+            if !self.is_written(id, s) {
+                out.fill(0);
+            } else {
+                let mut whole: Option<Stripe> = None;
+                let mut pos = within;
+                let mut out = out;
+                while !out.is_empty() {
+                    let (slot, uo) = (pos / SU, pos % SU);
+                    let l = out.len().min(SU - uo);
+                    let (dst, more) = out.split_at_mut(l);
+                    if whole.is_none() {
+                        match self.read_unit(&c, &sh, s, slot) {
+                            Some(unit) => dst.copy_from_slice(&unit[uo..uo + l]),
+                            None => whole = Some(self.load(&c, &sh, s)?),
+                        }
+                    }
+                    if let Some(st) = &whole {
+                        dst.copy_from_slice(&st.units[slot][uo..uo + l]);
+                    }
+                    pos += l;
+                    out = more;
+                }
+            }
+            off += n as u64;
+            buf = rest;
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, mut off: u64, mut data: &[u8]) -> Result<(), Error> {
+        self.check(off, data.len())?;
+        let mut group = Group::default();
+        let prepared = (|| {
+            while !data.is_empty() {
+                let (id, coff) = self.map.locate(off).ok_or(Error::OutOfRange)?;
+                let (c, sh) = self.chunk(id);
+                let sb = sh.stripe_bytes();
+                let (s, within) = (coff / sb, (coff % sb) as usize);
+                let n = data.len().min(sb as usize - within);
+                if group.0.len() + 5 * sh.width > MAX_EXTENTS {
+                    // Committed before the next stripe is prepared, so
+                    // that it builds on what this group left.
+                    self.commit(std::mem::take(&mut group))?;
+                }
+                let healthy = c.members.iter().all(|m| self.readable(m.drive).is_some());
+                if n == sb as usize && healthy && !self.in_log.contains(&(id, s)) {
+                    // The whole stripe, every drive there: straight to
+                    // the drives once the intent is logged.
+                    let mut st = Stripe::zeroed(sh.width);
+                    for (unit, src) in st.units.iter_mut().zip(data[..n].chunks(SU)) {
+                        unit.copy_from_slice(src);
+                    }
+                    st.compute_parity(&sh);
+                    let (txn, whole, _) = &mut group;
+                    txn.intent(id, s);
+                    whole.push(Whole { c, sh, s, st });
+                } else {
+                    let (txn, _, stripes) = &mut group;
+                    self.prepare_logged(&c, &sh, s, within, &data[..n], txn)?;
+                    stripes.push((id, s));
+                }
+                off += n as u64;
+                data = &data[n..];
+            }
+            Ok(())
+        })();
+        if prepared.is_err() {
+            self.csum_pending.borrow_mut().clear();
+        }
+        prepared?;
+        self.commit(group)
+    }
+
+    /// Puts a write to part of a stripe, or to a stripe with a drive
+    /// missing, into a transaction.
+    fn prepare_logged(
+        &mut self,
+        c: &Chunk,
+        sh: &Shape,
+        s: u64,
+        within: usize,
+        data: &[u8],
+        txn: &mut Txn,
+    ) -> Result<(), Error> {
+        if self.unsettled.contains(&(c.id, s)) {
+            // A record of this write replayed after a power cut would
+            // assume the stripe's in-place data had all arrived.
+            self.checkpoint()?;
+        }
+        // A first write lays down the whole stripe, zeros included, so
+        // that the drives hold what the checksums describe.
+        let fresh = !self.is_written(c.id, s);
+        let mut st = if fresh {
+            let there = c.members.iter().filter(|m| self.writable(m.drive).is_some()).count();
+            if sh.width - there > sh.parity {
+                return Err(Error::DataLoss { chunk: c.id, stripe: s });
+            }
+            Stripe::zeroed(sh.width)
+        } else {
+            self.load(c, sh, s)?
+        };
+        let mut touched = vec![fresh; sh.width];
+        // The block rows that change, in any unit: only those are
+        // logged, for the data units touched and for parity.
+        let (mut lo, mut hi) = if fresh { (0, BPU) } else { (BPU, 0) };
+        let mut pos = within;
+        let mut src = data;
+        while !src.is_empty() {
+            let (slot, uo) = (pos / SU, pos % SU);
+            let l = src.len().min(SU - uo);
+            (lo, hi) = (lo.min(uo / B), hi.max((uo + l).div_ceil(B)));
+            st.units[slot][uo..uo + l].copy_from_slice(&src[..l]);
+            touched[slot] = true;
+            pos += l;
+            src = &src[l..];
+        }
+        st.compute_parity(sh);
+        for t in &mut touched[sh.data()..] {
+            *t = true;
+        }
+        self.store(c, sh, s, &st, &touched, &touched, lo..hi, Some(txn));
+        if fresh {
+            // The bit is set now so that the image holds it, along with
+            // those of earlier stripes of this request. Records replay
+            // in order, so an image never claims a stripe whose own
+            // record is missing.
+            self.set_written(c.id, s);
+            let bitmap = self.bitmap_block(c.id);
+            for m in &c.members {
+                self.put(Some(txn), m.drive, bitmap_offset(*m), &bitmap);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- maintenance ----
+
+    fn written_stripes(&self, chunk: ChunkId) -> Vec<u64> {
+        (0..units_per_slab()).filter(|&s| self.is_written(chunk, s)).collect()
+    }
+
+    fn data_chunks(&self) -> Vec<ChunkId> {
+        self.pool.chunks.iter().filter(|c| Shape::of(c).is_some()).map(|c| c.id).collect()
+    }
+
+    /// Verifies every written stripe, repairing what it can.
+    pub fn scrub(&mut self) -> ScrubReport {
+        let _ = self.sync_log();
+        let before = self.stats;
+        let mut report = ScrubReport::default();
+        for id in self.data_chunks() {
+            let (c, sh) = self.chunk(id);
+            for s in self.written_stripes(id) {
+                report.stripes += 1;
+                let Ok(mut st) = self.load(&c, &sh, s) else {
+                    report.lost.push((id, s));
+                    continue;
+                };
+                // Every block passed its checksum; do data and parity
+                // also agree? The data is taken as right.
+                let stored: Vec<Vec<u8>> = st.units[sh.data()..].to_vec();
+                st.compute_parity(&sh);
+                let mut fix = vec![false; sh.width];
+                for (i, old) in stored.iter().enumerate() {
+                    fix[sh.data() + i] = *old != st.units[sh.data() + i];
+                }
+                if fix.iter().any(|&f| f) {
+                    self.stats.parity_rewritten += 1;
+                    self.store(&c, &sh, s, &st, &fix, &fix, 0..BPU, None);
+                }
+            }
+        }
+        let now = self.stats;
+        report.repaired = Stats {
+            data_repaired: now.data_repaired - before.data_repaired,
+            parity_repaired: now.parity_repaired - before.parity_repaired,
+            csum_repaired: now.csum_repaired - before.csum_repaired,
+            parity_rewritten: now.parity_rewritten - before.parity_rewritten,
+        };
+        report
+    }
+
+    /// Puts a new drive in place of `drive` and rebuilds onto it every
+    /// written stripe that had a member there. Returns the stripes
+    /// rebuilt. Nothing is read from the new drive until it is whole.
+    pub fn replace(&mut self, drive: DriveId, dev: D) -> Result<u64, Error> {
+        // Nothing logged before now may be replayed onto the new drive.
+        self.checkpoint()?;
+        let d = drive as usize;
+        let uuid = drive_uuid(self.pool.id, drive, self.pool.generation + 1);
+        let sb = Superblock { pool: self.pool.id, uuid, index: drive }.encode();
+        dev.write(0, &sb).map_err(|_| Error::Io)?;
+        dev.write(tail_super(dev.size()), &sb).map_err(|_| Error::Io)?;
+        self.devs[d] = Some(dev);
+        self.pool.drives[d].uuid = uuid;
+        self.pool.drives[d].state = DriveState::Rebuilding;
+        self.write_map()?;
+        // Its copy of the log starts here.
+        self.checkpoint()?;
+        self.rebuild(drive)
+    }
+
+    /// Carries on with the rebuilds a stop or a power cut interrupted.
+    /// Returns the stripes rebuilt.
+    pub fn resume_rebuilds(&mut self) -> Result<u64, Error> {
+        let mut rebuilt = 0;
+        for d in 0..self.pool.drives.len() {
+            if self.pool.drives[d].state == DriveState::Rebuilding && self.devs[d].is_some() {
+                rebuilt += self.rebuild(d as DriveId)?;
+            }
+        }
+        Ok(rebuilt)
+    }
+
+    fn rebuild(&mut self, drive: DriveId) -> Result<u64, Error> {
+        self.sync_log()?;
+        let mut rebuilt = 0;
+        for id in self.data_chunks() {
+            let (c, sh) = self.chunk(id);
+            let Some(member) = c.members.iter().position(|m| m.drive == drive) else { continue };
+            for s in self.written_stripes(id) {
+                let st = self.load(&c, &sh, s)?;
+                let mut units = vec![false; sh.width];
+                units[sh.slot(s, member)] = true;
+                // The new slab also holds checksum copies for its
+                // neighbours, so all of the stripe's are written again.
+                self.store(&c, &sh, s, &st, &units, &vec![true; sh.width], 0..BPU, None);
+                rebuilt += 1;
+            }
+            let bitmap = self.bitmap_block(id);
+            self.put(None, drive, bitmap_offset(c.members[member]), &bitmap);
+        }
+        // All of it durable before the drive is trusted.
+        self.checkpoint()?;
+        self.pool.drives[drive as usize].state = DriveState::Ok;
+        self.write_map()?;
+        Ok(rebuilt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alloc::Policy;
+    use crate::dev::MemDev;
+    use crate::layout::{RESERVED_HEAD, RESERVED_TAIL, SLAB};
+    use crate::testutil::Rng;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    type Devs = Vec<Arc<MemDev>>;
+
+    /// Device contents as they should be, by block number.
+    #[derive(Default, Clone)]
+    struct Model(BTreeMap<u64, Vec<u8>>);
+
+    impl Model {
+        fn write(&mut self, off: u64, data: &[u8]) {
+            for (i, blk) in data.chunks(B).enumerate() {
+                self.0.insert(off / BLOCK + i as u64, blk.to_vec());
+            }
+        }
+
+        fn check(&self, a: &mut Array<Arc<MemDev>>) {
+            let mut buf = vec![0u8; B];
+            for (n, want) in &self.0 {
+                a.read(n * BLOCK, &mut buf).unwrap_or_else(|e| panic!("block {n}: {e:?}"));
+                assert!(buf == *want, "block {n} differs");
+            }
+        }
+    }
+
+    fn drive_bytes(slabs: u64) -> u64 {
+        slabs * SLAB + RESERVED_HEAD + RESERVED_TAIL
+    }
+
+    fn make(parity: u8, slabs: &[u64]) -> (Array<Arc<MemDev>>, Devs) {
+        let sizes: Vec<u64> = slabs.iter().map(|&n| drive_bytes(n)).collect();
+        let devs: Devs = sizes.iter().map(|&s| Arc::new(MemDev::new(s))).collect();
+        (make_on(parity, 0xA11CE, &devs), devs)
+    }
+
+    /// A new pool on drives that may have been used before.
+    fn make_on(parity: u8, id: u64, devs: &Devs) -> Array<Arc<MemDev>> {
+        let sizes: Vec<u64> = devs.iter().map(|d| d.size()).collect();
+        let mut pool = Pool::new(Policy { parity, max_width: 16 }, &sizes).unwrap().with_id(id);
+        pool.alloc_log(1).unwrap();
+        pool.fill();
+        Array::create(pool, devs.clone()).unwrap()
+    }
+
+    /// The same array on copies of the drives, to break in another way.
+    fn fork(a: &Array<Arc<MemDev>>, devs: &Devs) -> (Array<Arc<MemDev>>, Devs) {
+        let devs: Devs = devs.iter().map(|d| Arc::new(d.fork())).collect();
+        let _ = a;
+        (Array::assemble(devs.clone()).unwrap(), devs)
+    }
+
+    /// Random writes near the start of every chunk and across the
+    /// boundaries between chunks, stripes and units.
+    fn scribble(a: &mut Array<Arc<MemDev>>, model: &mut Model, rng: &mut Rng, writes: usize) {
+        let chunks = a.data_chunks().len();
+        for _ in 0..writes {
+            let start = a.map().start_of(rng.below(chunks as u64) as usize);
+            let near = start + rng.below(600) * BLOCK;
+            let off = near.saturating_sub(40 * BLOCK);
+            let len = ((1 + rng.below(48)) * BLOCK).min(a.size() - off) as usize;
+            let mut data = vec![0u8; len];
+            rng.fill(&mut data);
+            a.write(off, &data).unwrap();
+            model.write(off, &data);
+        }
+    }
+
+    /// The `n`th data chunk (chunk 0 is the log).
+    fn dc(a: &Array<Arc<MemDev>>, n: usize) -> ChunkId {
+        a.data_chunks()[n]
+    }
+
+    /// 6, 6, 6, 4, 4 and 2 slabs, one of the first three's for the log:
+    /// chunks of width 6, 5 and 3.
+    const MIXED: [u64; 6] = [6, 6, 6, 4, 4, 2];
+
+    fn mixed(seed: u64, writes: usize) -> (Array<Arc<MemDev>>, Devs, Model) {
+        let (mut a, devs) = make(2, &MIXED);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(seed), writes);
+        // Tests break the drives next: nothing may still be waiting.
+        a.flush().unwrap();
+        (a, devs, model)
+    }
+
+    #[test]
+    fn mixed_pool_has_three_widths() {
+        let (a, _) = make(2, &MIXED);
+        let mut widths: Vec<usize> = a.data_chunks().iter().map(|&id| a.chunk(id).1.width).collect();
+        widths.dedup();
+        assert_eq!(widths, [6, 5, 3]);
+    }
+
+    #[test]
+    fn reads_back_what_was_written() {
+        let (mut a, _, model) = mixed(11, 300);
+        model.check(&mut a);
+        // Unwritten space is zeros, and a long read crosses everything.
+        let mut buf = vec![1u8; 64 * B];
+        let far = a.map().start_of(1) + 1000 * STRIPE_UNIT;
+        a.read(far, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+        assert_eq!(a.stats, Stats::default());
+        let report = a.scrub();
+        assert!(report.stripes > 0);
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+    }
+
+    #[test]
+    fn rejects_bad_requests() {
+        let (mut a, _) = make(2, &[2, 2, 2]);
+        let mut buf = vec![0u8; B];
+        assert_eq!(a.read(1, &mut buf), Err(Error::Unaligned));
+        assert_eq!(a.read(0, &mut buf[..100]), Err(Error::Unaligned));
+        assert_eq!(a.read(a.size(), &mut buf), Err(Error::OutOfRange));
+        assert_eq!(a.write(a.size() - BLOCK, &[0u8; 2 * B]), Err(Error::OutOfRange));
+        assert!(a.write(a.size() - BLOCK, &buf).is_ok());
+    }
+
+    #[test]
+    fn survives_any_two_drives() {
+        let (a, devs, model) = mixed(12, 120);
+        for x in 0..MIXED.len() {
+            for y in x..MIXED.len() {
+                let (mut b, _) = fork(&a, &devs);
+                b.fail_drive(x as DriveId);
+                b.fail_drive(y as DriveId);
+                model.check(&mut b);
+            }
+        }
+    }
+
+    #[test]
+    fn three_drives_gone_is_data_loss_not_bad_data() {
+        let (mut a, _, model) = mixed(13, 60);
+        for d in 0..3 {
+            a.fail_drive(d);
+        }
+        let mut buf = vec![0u8; B];
+        let mut lost = 0;
+        for (n, want) in &model.0 {
+            match a.read(n * BLOCK, &mut buf) {
+                Ok(()) => assert!(buf == *want),
+                Err(Error::DataLoss { .. }) => lost += 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(lost > 0);
+    }
+
+    #[test]
+    fn writes_while_degraded_then_loses_other_drives() {
+        let (mut a, devs, mut model) = mixed(14, 80);
+        a.fail_drive(1);
+        a.fail_drive(4);
+        scribble(&mut a, &mut model, &mut Rng::new(15), 80);
+        model.check(&mut a);
+        // New drives in their place, rebuilt one at a time.
+        assert!(a.replace(1, Arc::new(MemDev::new(drive_bytes(MIXED[1])))).unwrap() > 0);
+        model.check(&mut a);
+        assert!(a.replace(4, Arc::new(MemDev::new(drive_bytes(MIXED[4])))).unwrap() > 0);
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        // Whole again: any two of the others may now go.
+        drop(devs);
+        a.fail_drive(0);
+        a.fail_drive(2);
+        model.check(&mut a);
+    }
+
+    /// Offsets on drives of every unit of the first written stripe of a
+    /// chunk, by slot.
+    fn units_of(a: &Array<Arc<MemDev>>, chunk: ChunkId) -> (u64, Vec<(DriveId, u64)>) {
+        let (c, sh) = a.chunk(chunk);
+        let s = a.written_stripes(chunk)[0];
+        let at = (0..sh.width)
+            .map(|slot| {
+                let m = c.members[sh.member(s, slot)];
+                (m.drive, unit_offset(m, s))
+            })
+            .collect();
+        (s, at)
+    }
+
+    #[test]
+    fn repairs_corruption_and_bad_sectors() {
+        let (mut a, devs, model) = mixed(16, 100);
+        let (_, at) = units_of(&a, dc(&a, 0));
+        // Width 6: slots 0..4 data, 4 and 5 parity. Damage two data
+        // units in the same block row, and a parity unit elsewhere.
+        devs[at[0].0 as usize].corrupt(at[0].1 + 100);
+        devs[at[2].0 as usize].set_unreadable(at[2].1);
+        devs[at[5].0 as usize].corrupt(at[5].1 + 5 * BLOCK);
+        let report = a.scrub();
+        assert!(report.lost.is_empty());
+        assert_eq!(report.repaired.data_repaired, 2);
+        assert_eq!(report.repaired.parity_repaired, 1);
+        model.check(&mut a);
+        // Put right on the drives, not just in the answer.
+        assert_eq!(a.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn a_read_repairs_what_it_trips_over() {
+        let (mut a, devs, model) = mixed(17, 100);
+        let (_, at) = units_of(&a, dc(&a, 2));
+        devs[at[1].0 as usize].corrupt(at[1].1);
+        model.check(&mut a);
+        assert_eq!(a.stats.data_repaired, 1);
+        model.check(&mut a);
+        assert_eq!(a.stats.data_repaired, 1);
+    }
+
+    #[test]
+    fn three_bad_blocks_in_a_row_are_reported_lost() {
+        let (mut a, devs, _) = mixed(18, 100);
+        let (s, at) = units_of(&a, dc(&a, 0));
+        for slot in [0, 1, 4] {
+            devs[at[slot].0 as usize].corrupt(at[slot].1 + 3 * BLOCK);
+        }
+        assert_eq!(a.scrub().lost, [(dc(&a, 0), s)]);
+    }
+
+    #[test]
+    fn a_lost_write_is_noticed() {
+        let (mut a, devs) = make(2, &[2, 2, 2, 2]);
+        let mut model = Model::default();
+        let old = vec![1u8; 2 * SU];
+        a.write(0, &old).unwrap();
+        // Drive 0 acknowledges the next writes and keeps none of them:
+        // its data and its own checksum copy both stay old.
+        devs[0].set_drop_writes(true);
+        let new = vec![2u8; 2 * SU];
+        a.write(0, &new).unwrap();
+        devs[0].set_drop_writes(false);
+        model.write(0, &new);
+        model.check(&mut a);
+        assert!(a.stats.data_repaired + a.stats.parity_repaired > 0);
+        let again = a.scrub();
+        assert!(again.lost.is_empty());
+        model.check(&mut a);
+        assert_eq!(a.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn a_bad_checksum_copy_does_not_cost_the_data() {
+        let (mut a, devs, model) = mixed(19, 60);
+        let (c, sh) = a.chunk(dc(&a, 0));
+        let s = a.written_stripes(c.id)[0];
+        // Break two of the three copies of one unit's checksums.
+        let member = sh.member(s, 0);
+        for copy in [0, 2] {
+            let holder = c.members[sh.csum_holder(member, copy)];
+            let (off, range) = csum_place(holder, copy, s);
+            devs[holder.drive as usize].corrupt(off + range.start as u64);
+        }
+        let report = a.scrub();
+        assert!(report.lost.is_empty());
+        assert_eq!(report.repaired.data_repaired, 0);
+        assert!(report.repaired.csum_repaired > 0);
+        model.check(&mut a);
+        assert_eq!(a.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn scrub_mends_a_single_bad_checksum_copy() {
+        let (mut a, devs, model) = mixed(21, 60);
+        let (c, sh) = a.chunk(dc(&a, 0));
+        let s = a.written_stripes(c.id)[0];
+        for copy in 0..3 {
+            let member = sh.member(s, copy);
+            let holder = c.members[sh.csum_holder(member, copy)];
+            let (off, range) = csum_place(holder, copy, s);
+            devs[holder.drive as usize].corrupt(off + range.start as u64 + 8);
+        }
+        let report = a.scrub();
+        assert!(report.lost.is_empty());
+        assert_eq!(report.repaired, Stats { csum_repaired: 3, ..Stats::default() });
+        assert_eq!(a.scrub().repaired, Stats::default());
+        model.check(&mut a);
+    }
+
+    #[test]
+    fn scrub_finds_parity_that_disagrees_with_data() {
+        let (mut a, devs) = make(2, &[2, 2, 2, 2]);
+        a.write(0, &vec![5u8; SU]).unwrap();
+        a.flush().unwrap();
+        // Stale parity with checksums to match: write P as it would be
+        // for other data, through the engine's own store.
+        let (c, sh) = a.chunk(dc(&a, 0));
+        let mut st = a.load(&c, &sh, 0).unwrap();
+        st.units[sh.data()].fill(9);
+        let mut only_p = vec![false; sh.width];
+        only_p[sh.data()] = true;
+        a.store(&c, &sh, 0, &st, &only_p, &only_p, 0..BPU, None);
+        let report = a.scrub();
+        assert_eq!(report.repaired.parity_rewritten, 1);
+        assert_eq!(a.scrub().repaired, Stats::default());
+        drop(devs);
+    }
+
+    #[test]
+    fn reopens_after_a_clean_stop() {
+        let (mut a, devs, mut model) = mixed(22, 60);
+        a.set_log_limit(2 << 20).unwrap();
+        scribble(&mut a, &mut model, &mut Rng::new(23), 60);
+        assert!(a.log_resets > 0, "the small log filled and started again");
+        drop(a);
+        let mut b = Array::assemble(devs.clone()).unwrap();
+        model.check(&mut b);
+        let report = b.scrub();
+        assert!(report.stripes > 0);
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+    }
+
+    #[test]
+    fn assembles_from_drives_in_any_order() {
+        let (a, devs, model) = mixed(24, 60);
+        drop(a);
+        let mut shuffled = devs.clone();
+        shuffled.reverse();
+        shuffled.swap(1, 4);
+        let mut b = Array::assemble(shuffled).unwrap();
+        model.check(&mut b);
+        assert_eq!(b.scrub().repaired, Stats::default());
+        // Without two of them, and with a blank drive thrown in.
+        drop(b);
+        let some = vec![
+            devs[5].clone(),
+            Arc::new(MemDev::new(drive_bytes(6))),
+            devs[0].clone(),
+            devs[3].clone(),
+            devs[2].clone(),
+        ];
+        let mut b = Array::assemble(some).unwrap();
+        model.check(&mut b);
+        let states: Vec<DriveState> = b.pool().drives.iter().map(|d| d.state).collect();
+        use DriveState::{Missing, Ok as Good};
+        assert_eq!(states, [Good, Missing, Good, Good, Missing, Good]);
+    }
+
+    #[test]
+    fn a_drive_that_comes_back_is_not_trusted() {
+        let (mut a, devs, mut model) = mixed(25, 60);
+        a.fail_drive(1);
+        scribble(&mut a, &mut model, &mut Rng::new(26), 60);
+        drop(a);
+        // Drive 1 is back at the next start, with what it had before.
+        let mut b = Array::assemble(devs.clone()).unwrap();
+        assert_eq!(b.pool().drives[1].state, DriveState::Missing);
+        model.check(&mut b);
+        // It can serve as its own replacement, rebuilt in full.
+        assert!(b.replace(1, devs[1].clone()).unwrap() > 0);
+        assert_eq!(b.pool().drives[1].state, DriveState::Ok);
+        let report = b.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        b.fail_drive(0);
+        b.fail_drive(2);
+        model.check(&mut b);
+        // And once more from the drives alone.
+        drop(b);
+        let mut c = Array::assemble(devs.clone()).unwrap();
+        assert_eq!(c.pool().drives[0].state, DriveState::Missing);
+        assert_eq!(c.pool().drives[1].state, DriveState::Ok);
+        model.check(&mut c);
+    }
+
+    #[test]
+    fn too_few_drives_is_refused() {
+        let (mut a, devs, _) = mixed(27, 30);
+        a.fail_drive(1);
+        drop(a);
+        // Three of the five the pool still counts on.
+        let three = vec![devs[0].clone(), devs[2].clone(), devs[3].clone()];
+        assert!(matches!(Array::assemble(three), Err(Error::TooFewDrives)));
+        // The drive given up earlier, alone: its old map expects five more.
+        assert!(matches!(Array::assemble(vec![devs[1].clone()]), Err(Error::TooFewDrives)));
+        // Nothing was changed by the refusals.
+        let four = vec![devs[0].clone(), devs[2].clone(), devs[3].clone(), devs[5].clone()];
+        assert!(Array::assemble(four).is_ok());
+    }
+
+    #[test]
+    fn drives_that_are_not_one_pool() {
+        let (a, devs) = make(2, &[2, 2, 2]);
+        let (b, others) = make(2, &[2, 2, 2]);
+        drop((a, b));
+        let other = make_on(2, 0xB0B, &others);
+        drop(other);
+        let mixed = vec![devs[0].clone(), others[1].clone(), devs[2].clone()];
+        assert!(matches!(Array::assemble(mixed), Err(Error::MixedPools)));
+        let blank: Devs = vec![Arc::new(MemDev::new(drive_bytes(2)))];
+        assert!(matches!(Array::assemble(blank), Err(Error::NotAPool)));
+        assert!(matches!(Array::<Arc<MemDev>>::assemble(vec![]), Err(Error::NotAPool)));
+    }
+
+    #[test]
+    fn a_new_pool_on_used_drives_starts_empty() {
+        let (mut a, devs, model) = mixed(28, 60);
+        a.set_log_limit(2 << 20).unwrap();
+        drop(a);
+        let mut b = make_on(2, 0xB0B, &devs);
+        let mut buf = vec![1u8; B];
+        for n in model.0.keys() {
+            b.read(n * BLOCK, &mut buf).unwrap();
+            assert!(buf.iter().all(|&x| x == 0), "block {n} of the old pool shows through");
+        }
+        assert_eq!(b.scrub().stripes, 0);
+        let mut fresh = Model::default();
+        scribble(&mut b, &mut fresh, &mut Rng::new(29), 40);
+        drop(b);
+        let mut c = Array::assemble(devs.clone()).unwrap();
+        assert_eq!(c.pool().id, 0xB0B);
+        fresh.check(&mut c);
+        assert_eq!(c.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn a_pool_without_a_log_is_refused() {
+        let sizes = [drive_bytes(2); 3];
+        let mut pool = Pool::new(Policy::default(), &sizes).unwrap();
+        pool.fill();
+        let devs: Devs = sizes.iter().map(|&s| Arc::new(MemDev::new(s))).collect();
+        assert!(matches!(Array::create(pool, devs), Err(Error::NoLog)));
+    }
+
+    #[test]
+    fn single_parity_and_mirrors() {
+        // 4, 4 and 2 slabs less the log, one parity: width 3, then 2.
+        let (mut a, devs) = make(1, &[4, 4, 2]);
+        let mut widths: Vec<usize> = a.data_chunks().iter().map(|&id| a.chunk(id).1.width).collect();
+        widths.dedup();
+        assert_eq!(widths, [3, 2]);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(20), 150);
+        model.check(&mut a);
+        for d in 0..3 {
+            let (mut b, _) = fork(&a, &devs);
+            b.fail_drive(d);
+            model.check(&mut b);
+        }
+        a.fail_drive(0);
+        a.replace(0, Arc::new(MemDev::new(drive_bytes(4)))).unwrap();
+        a.fail_drive(1);
+        model.check(&mut a);
+    }
+}

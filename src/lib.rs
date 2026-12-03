@@ -5,6 +5,7 @@
 //! simulator before it is driven by ublk.
 
 pub mod alloc;
+pub mod array;
 pub mod crc;
 pub mod dev;
 pub mod geom;
