@@ -17,6 +17,8 @@ It has not run on real disks yet: today a "drive" is a regular file.
 - **Checksums.** Every 4 KiB block, parity included, has a CRC32C kept
   in three places. Reads verify and repair from parity; `scrub` checks
   everything.
+- **Discard.** `fstrim` or the `discard` mount option tells mixraid
+  which stripes hold nothing, so scrub and rebuild skip them.
 - **No write hole.** A write-ahead log, in three copies on the drives
   themselves, makes every stripe update all-or-nothing across a power
   cut. No separate log device is needed.
@@ -155,7 +157,7 @@ ublk server is Linux-only.
 - Drive write errors are not handled.
 - Adding and removing drives, rebalancing.
 - Scrub and replace while the pool is served.
-- More than one thread; discard.
+- More than one thread.
 
 The design, as first drafted, is in `docs/design/index.html`. It
 predates the code and differs from it in details.

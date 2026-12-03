@@ -1,8 +1,8 @@
 //! Power cuts at every point of a workload.
 //!
-//! One run: a fixed sequence of small writes, whole-stripe writes and
-//! flushes on drives with write caches, with the power cut at the `n`th
-//! drive operation. Each drive then keeps a random part of what it had
+//! One run: a fixed sequence of small writes, whole-stripe writes,
+//! discards and flushes on drives with write caches, with the power cut
+//! at the `n`th drive operation. Each drive then keeps a random part of what it had
 //! not flushed, the array is put back together, and it must show
 //!
 //! - for every block, the contents it had at the last flush that
@@ -32,7 +32,7 @@ const B: usize = BLOCK as usize;
 const DRIVES: [u64; 5] = [4, 4, 4, 3, 2];
 /// Small enough that the log fills and restarts every few writes.
 const LOG_BYTES: u64 = 1 << 20;
-const OPS: usize = 22;
+const OPS: usize = 26;
 
 type Devs = Vec<Arc<MemDev>>;
 
@@ -85,7 +85,10 @@ impl Run {
 
 /// Runs the workload with the power cut at drive operation `cut`.
 fn run(seed: u64, cut: Option<i64>, gone: &[DriveId]) -> Run {
-    let pool = pool();
+    run_on(pool(), seed, cut, gone)
+}
+
+fn run_on(pool: Pool, seed: u64, cut: Option<i64>, gone: &[DriveId]) -> Run {
     let fuse = Fuse::new();
     let devs: Devs =
         pool.drives.iter().map(|d| Arc::new(MemDev::volatile(d.bytes, fuse.clone()))).collect();
@@ -114,7 +117,21 @@ fn run(seed: u64, cut: Option<i64>, gone: &[DriveId]) -> Run {
         // The first few stripes of each chunk, so that writes overlap.
         let n = rng.below(shapes.len() as u64) as usize;
         let start = a.map().start_of(n);
-        let (off, len) = if kind < 50 {
+        if kind < 25 {
+            // Whole stripes, so that all of the range reads as zeros.
+            let sb = shapes[n].stripe_bytes();
+            let (off, len) = (start + rng.below(4) * sb, (1 + rng.below(2)) * sb);
+            match a.discard(off, len) {
+                Ok(_) => run.wrote(off, &vec![0u8; len as usize]),
+                Err(_) if fuse.tripped() => {
+                    run.wrote(off, &vec![0u8; len as usize]);
+                    break;
+                }
+                Err(e) => panic!("a discard failed with the power on: {e:?}"),
+            }
+            continue;
+        }
+        let (off, len) = if kind < 55 {
             run.whole += 1;
             let sb = shapes[n].stripe_bytes();
             (start + rng.below(4) * sb, (1 + rng.below(3)) * sb)

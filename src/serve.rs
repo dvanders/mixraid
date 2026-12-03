@@ -17,6 +17,8 @@ use crate::layout::BLOCK;
 
 const DEPTH: u16 = 64;
 const MAX_IO: u32 = 1 << 20;
+/// The most one discard may cover: its length must fit the result.
+const MAX_DISCARD: u32 = 1 << 30;
 
 type Shared<D> = Arc<Mutex<Array<D>>>;
 
@@ -24,11 +26,14 @@ fn handle<D: Dev>(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, ar
     let iod = q.get_iod(tag);
     let off = iod.start_sector << 9;
     let bytes = (iod.nr_sectors as usize) << 9;
-    if bytes > buf.len() {
+    let op = iod.op_flags & 0xff;
+    // A discard carries no data and may be far longer than a buffer.
+    if op != libublk::sys::UBLK_IO_OP_DISCARD && bytes > buf.len() {
         return -libc::EINVAL;
     }
     let mut array = array.lock().unwrap();
-    let done = match iod.op_flags & 0xff {
+    let done = match op {
+        libublk::sys::UBLK_IO_OP_DISCARD => array.discard(off, bytes as u64).map(|_| ()),
         libublk::sys::UBLK_IO_OP_READ => {
             // SAFETY: the buffer belongs to this tag, which this thread
             // is serving, and `bytes` is within it.
@@ -86,6 +91,13 @@ pub fn serve<D: Dev + Send + 'static>(array: Array<D>) -> Result<(), String> {
         dev.set_default_params(size);
         dev.tgt.params.basic.logical_bs_shift = shift;
         dev.tgt.params.basic.physical_bs_shift = shift;
+        dev.tgt.params.types |= libublk::sys::UBLK_PARAM_TYPE_DISCARD;
+        dev.tgt.params.discard = libublk::sys::ublk_param_discard {
+            discard_granularity: BLOCK as u32,
+            max_discard_sectors: MAX_DISCARD >> 9,
+            max_discard_segments: 1,
+            ..Default::default()
+        };
         Ok(())
     };
     let last = array.clone();

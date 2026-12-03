@@ -12,6 +12,6 @@ publish = false
 libublk = "0.4.8"
 libc = "0.2"
 
-# The fault tests push gigabytes through table-driven parity.
+# The fault tests push gigabytes through parity and checksums.
 [profile.test]
 opt-level = 2

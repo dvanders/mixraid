@@ -446,6 +446,10 @@ impl<D: Dev> Array<D> {
         self.written[chunk as usize][(stripe / 64) as usize] & (1 << (stripe % 64)) != 0
     }
 
+    fn clear_written(&mut self, chunk: ChunkId, stripe: u64) {
+        self.written[chunk as usize][(stripe / 64) as usize] &= !(1 << (stripe % 64));
+    }
+
     fn set_written(&mut self, chunk: ChunkId, stripe: u64) {
         self.written[chunk as usize][(stripe / 64) as usize] |= 1 << (stripe % 64);
     }
@@ -1094,6 +1098,53 @@ impl<D: Dev> Array<D> {
         Ok(())
     }
 
+    /// Forgets what the range held: every stripe that lies wholly inside
+    /// it becomes unwritten and reads as zeros from now on. Parts of
+    /// stripes at the ends are left as they are, which a discard may do.
+    /// Returns the stripes forgotten. Like a write, it is durable once a
+    /// flush has returned.
+    pub fn discard(&mut self, mut off: u64, mut len: u64) -> Result<u64, Error> {
+        if !off.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) {
+            return Err(Error::Unaligned);
+        }
+        if off.checked_add(len).is_none_or(|end| end > self.size()) {
+            return Err(Error::OutOfRange);
+        }
+        let mut forgotten = 0;
+        let mut group = Group::default();
+        while len > 0 {
+            let (id, coff) = self.map.locate(off).ok_or(Error::OutOfRange)?;
+            let (c, sh) = self.chunk(id);
+            let sb = sh.stripe_bytes();
+            let n = len.min(units_per_slab() * sb - coff);
+            let mut changed = false;
+            for s in coff.div_ceil(sb)..(coff + n) / sb {
+                if !self.is_written(id, s) {
+                    continue;
+                }
+                // If the stripe was written whole since the last flush,
+                // a power cut before the next one may bring it back as
+                // written, settled: one of the things it has held.
+                self.clear_written(id, s);
+                changed = true;
+                forgotten += 1;
+            }
+            if changed {
+                if group.0.len() + sh.width > MAX_EXTENTS {
+                    self.commit(std::mem::take(&mut group))?;
+                }
+                let bitmap = self.bitmap_block(id);
+                for m in &c.members {
+                    self.put(Some(&mut group.0), m.drive, bitmap_offset(*m), &bitmap);
+                }
+            }
+            off += n;
+            len -= n;
+        }
+        self.commit(group)?;
+        Ok(forgotten)
+    }
+
     // ---- maintenance ----
 
     fn written_stripes(&self, chunk: ChunkId) -> Vec<u64> {
@@ -1600,6 +1651,64 @@ mod tests {
         let blank: Devs = vec![Arc::new(MemDev::new(drive_bytes(2)))];
         assert!(matches!(Array::assemble(blank), Err(Error::NotAPool)));
         assert!(matches!(Array::<Arc<MemDev>>::assemble(vec![]), Err(Error::NotAPool)));
+    }
+
+    #[test]
+    fn discard_forgets_whole_stripes_only() {
+        let (mut a, devs) = make(2, &[2, 2, 2, 2]);
+        let sb = Shape::of(&a.pool().chunks[dc(&a, 0) as usize]).unwrap().stripe_bytes();
+        let mut data = vec![0u8; 4 * sb as usize];
+        Rng::new(40).fill(&mut data);
+        a.write(0, &data).unwrap();
+        assert_eq!(a.discard(1, sb), Err(Error::Unaligned));
+        assert_eq!(a.discard(0, a.size() + BLOCK), Err(Error::OutOfRange));
+        // From the second block to a block into the fourth stripe:
+        // stripes 1 and 2 lie wholly inside.
+        assert_eq!(a.discard(BLOCK, 3 * sb), Ok(2));
+        let mut want = data.clone();
+        want[sb as usize..3 * sb as usize].fill(0);
+        for round in 0..2 {
+            let mut got = vec![1u8; want.len()];
+            a.read(0, &mut got).unwrap();
+            assert!(got == want, "round {round}");
+            let report = a.scrub();
+            assert_eq!((report.stripes, report.repaired, report.lost.len()), (2, Stats::default(), 0));
+            // The same after a stop and a start.
+            a.flush().unwrap();
+            a = Array::assemble(devs.clone()).unwrap();
+        }
+        // A forgotten stripe takes writes again, zeros around them.
+        a.write(sb + BLOCK, &data[..B]).unwrap();
+        want[sb as usize + B..sb as usize + 2 * B].copy_from_slice(&data[..B]);
+        let mut got = vec![1u8; want.len()];
+        a.read(0, &mut got).unwrap();
+        assert!(got == want);
+        assert_eq!(a.discard(0, 0), Ok(0));
+    }
+
+    #[test]
+    fn discard_of_everything_then_new_writes() {
+        let (mut a, devs, model) = mixed(41, 80);
+        assert!(a.discard(0, a.size()).unwrap() > 0);
+        let mut buf = vec![1u8; B];
+        for n in model.0.keys() {
+            a.read(n * BLOCK, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == 0), "block {n} after discard");
+        }
+        assert_eq!(a.scrub().stripes, 0);
+        // Not flushed: the discard is in the log and replays.
+        drop(a);
+        let mut a = Array::assemble(devs.clone()).unwrap();
+        assert_eq!(a.scrub().stripes, 0);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(42), 80);
+        model.check(&mut a);
+        let (mut b, _) = fork(&a, &devs);
+        b.fail_drive(0);
+        b.fail_drive(3);
+        model.check(&mut b);
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
     }
 
     #[test]
