@@ -417,3 +417,73 @@ fn power_cut_during_a_slab_move() {
         cut += 3;
     }
 }
+
+#[test]
+fn power_cut_while_a_drive_is_added() {
+    // The workload, then a sixth drive: taken in, levelled into and
+    // made chunks of, with the power cut at every seventh operation.
+    let base = run(11, None, &[]);
+    let size = reopen(&base, &[]).size();
+    let mut cut = 1;
+    let (mut unknown, mut known, mut grown) = (0, 0, 0);
+    loop {
+        let fuse = Fuse::new();
+        let mut devs: Devs = base.devs.iter().map(|d| Arc::new(d.fork_on(fuse.clone()))).collect();
+        let new = Arc::new(MemDev::volatile(4 * SLAB + RESERVED_HEAD + RESERVED_TAIL, fuse.clone()));
+        let mut a = Array::assemble(devs.clone()).unwrap();
+        devs.push(new.clone());
+        fuse.arm(cut);
+        let _ = a.add(new.clone()).and_then(|_| a.rebalance(|_| ()));
+        drop(a);
+        let lost_power = fuse.tripped();
+        fuse.disarm();
+        if lost_power {
+            for (i, d) in devs.iter().enumerate() {
+                d.crash(cut as u64 * 223 + i as u64);
+            }
+        }
+
+        // The new drive is offered with the others; the pool takes it
+        // if its map knows it.
+        let what = format!("add cut at {cut}");
+        let mut a = Array::assemble(devs.clone()).expect("the array opens after a power cut");
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        assert!(a.pool().drives.iter().all(|d| d.state == DriveState::Ok), "{what}: a drive was given up");
+        match (a.member(&new), a.size() > size) {
+            (None, false) => {
+                unknown += 1;
+                assert_eq!(a.pool().drives.len(), 5, "{what}");
+                a.add(new.clone()).unwrap();
+            }
+            (Some(5), false) => known += 1,
+            (Some(5), true) => grown += 1,
+            other => panic!("{what}: {other:?}"),
+        }
+        // Asked again, it finishes.
+        a.rebalance(|_| ()).unwrap();
+        assert!(a.size() > size, "{what}");
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0)), "{what}");
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        // The new space takes writes, and two drives may go.
+        let mut data = vec![0u8; 40 * B];
+        Rng::new(cut as u64).fill(&mut data);
+        a.write(size - 20 * BLOCK, &data).unwrap();
+        a.flush().unwrap();
+        let (x, y) = ((cut % 6) as DriveId, ((cut / 6 + 1 + cut) % 6) as DriveId);
+        a.fail_drive(x);
+        a.fail_drive(y);
+        let mut got = vec![0u8; data.len()];
+        a.read(size - 20 * BLOCK, &mut got).unwrap();
+        assert!(got == data, "{what}, then drives {x} and {y} lost");
+        if !lost_power {
+            eprintln!(
+                "add: {cut} cut points, every seventh tried; drive unknown {unknown}, known {known}, pool grown {grown}"
+            );
+            assert!(unknown > 0 && known > 5 && grown > 0);
+            return;
+        }
+        cut += 7;
+    }
+}

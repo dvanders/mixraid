@@ -23,6 +23,14 @@ mixraid replace N NEW FILE...
     Rebuilds drive N of a pool that is not being served onto NEW, a file
     at least as big, from the pool's other drives FILE. What NEW held is
     gone. If interrupted, serve or scrub carries on with NEW among FILE.
+mixraid add NEW FILE...
+    Takes NEW, a file of any size from one slab up, into a pool that is
+    not being served, moves slabs onto it until free space is even, and
+    grows the pool by the chunks that then fit. What NEW held is gone.
+    The filesystem on the device is grown separately, once it is served.
+mixraid rebalance FILE...
+    Carries on with an add that was interrupted. Name every file, the
+    added one too.
 mixraid status FILE...
     Shows a pool's drives and size. Like serve, it gives up drives of the
     pool that are not among FILE.
@@ -49,6 +57,8 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("stop") => stop(&args[1..]),
         Some("scrub") => scrub(&args[1..]),
         Some("replace") => replace(&args[1..]),
+        Some("add") => add(&args[1..]),
+        Some("rebalance") => rebalance(&mut assemble(&args[1..])?),
         Some("status") => status(&args[1..]),
         Some("-h" | "--help" | "help") | None => {
             println!("{USAGE}");
@@ -164,6 +174,51 @@ fn replace(args: &[String]) -> Result<(), String> {
     let rebuilt = a.replace(n, dev).map_err(|e| format!("rebuild: {e:?}"))?;
     println!("rebuilt {rebuilt} stripes onto {new}");
     describe(&a);
+    Ok(())
+}
+
+fn add(args: &[String]) -> Result<(), String> {
+    let [new, rest @ ..] = args else {
+        return Err(format!("add needs the new file and the pool's files\n{USAGE}"));
+    };
+    let path = std::path::Path::new(new);
+    // If an earlier add was cut short, NEW may be the pool's already,
+    // and opening the pool without it would give it up.
+    let mut all = rest.to_vec();
+    all.push(new.clone());
+    let mut a = match Array::assemble(open_all(&all)?) {
+        Ok(a) => a,
+        Err(mixraid::array::Error::MixedPools) => assemble(rest)?,
+        Err(e) => return Err(format!("cannot open the pool: {e:?}")),
+    };
+    let dev = FileDev::open(path).map_err(|e| format!("{new}: {e}"))?;
+    match a.member(&dev) {
+        Some(n) => println!("{new} is drive {n} of the pool already"),
+        None => {
+            let n = a.add(dev).map_err(|e| format!("{new}: {e:?}"))?;
+            println!("{new} is drive {n}");
+        }
+    }
+    rebalance(&mut a)
+}
+
+fn rebalance(a: &mut Array<FileDev>) -> Result<(), String> {
+    use std::io::Write;
+    let before = a.size();
+    let (moves, chunks) = a
+        .rebalance(|n| {
+            eprint!("\rmoved {n} slabs");
+            let _ = std::io::stderr().flush();
+        })
+        .map_err(|e| format!("rebalance: {e:?}"))?;
+    if moves > 0 {
+        eprintln!();
+    }
+    println!("{moves} slabs moved, {chunks} chunks made");
+    describe(a);
+    if a.size() > before {
+        println!("grown by {}; grow the filesystem once the pool is served", size::show(a.size() - before));
+    }
     Ok(())
 }
 

@@ -224,12 +224,13 @@ impl Pool {
         Ok(pool)
     }
 
-    /// Takes one slab from each of the `want` drives with the most free
-    /// slabs (ties to the lower id), or from fewer if fewer have any, but
+    /// Takes one slab from each of the `want` whole drives with the most
+    /// free slabs (ties to the lower id), or from fewer if fewer have any, but
     /// never fewer than `min`. Nothing is taken on failure.
     fn take(&mut self, min: usize, want: usize, kind: ChunkKind) -> Option<ChunkId> {
-        let mut order: Vec<usize> =
-            (0..self.drives.len()).filter(|&i| !self.drives[i].free.is_empty()).collect();
+        let mut order: Vec<usize> = (0..self.drives.len())
+            .filter(|&i| self.drives[i].state == DriveState::Ok && !self.drives[i].free.is_empty())
+            .collect();
         if order.len() < min {
             return None;
         }
@@ -298,6 +299,56 @@ impl Pool {
         let at = free.partition_point(|&s| s > old.slab);
         free.insert(at, old.slab);
         Ok((old, new))
+    }
+
+    /// One more drive, whole and with every slab free. Returns its id.
+    pub fn add_drive(&mut self, bytes: u64, uuid: u64) -> Result<DriveId, String> {
+        if self.drives.len() >= DriveId::MAX as usize {
+            return Err("too many drives".into());
+        }
+        let slabs = u32::try_from(layout::slabs_on(bytes)).map_err(|_| "the drive is too large")?;
+        if slabs == 0 {
+            return Err("the drive is too small to hold a slab".into());
+        }
+        let id = self.drives.len() as DriveId;
+        self.drives.push(Drive {
+            id,
+            bytes,
+            uuid,
+            state: DriveState::Ok,
+            free: (0..slabs).rev().collect(),
+            slabs,
+        });
+        Ok(id)
+    }
+
+    /// The next move towards free space spread evenly over the whole
+    /// drives, which is what lets new chunks be wide: a member of a
+    /// data chunk, and the drive it should go to. A move goes from a
+    /// drive to one with at least two more free slabs, the emptiest
+    /// first. `None` when no such move is left.
+    pub fn level_move(&self) -> Option<(ChunkId, usize, DriveId)> {
+        let mut by_free: Vec<&Drive> =
+            self.drives.iter().filter(|d| d.state == DriveState::Ok).collect();
+        by_free.sort_by_key(|d| (d.free.len(), d.id));
+        for to in by_free.iter().rev() {
+            for from in &by_free {
+                if from.free.len() + 2 > to.free.len() {
+                    break;
+                }
+                // Later chunks first: narrower, and further from where
+                // a filesystem starts to fill.
+                for c in self.chunks.iter().rev() {
+                    if c.kind == ChunkKind::Log || c.members.iter().any(|m| m.drive == to.id) {
+                        continue;
+                    }
+                    if let Some(member) = c.members.iter().position(|m| m.drive == from.id) {
+                        return Some((c.id, member, to.id));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Allocates data chunks until no more fit.
@@ -444,6 +495,49 @@ mod tests {
         let (_, back) = p.move_member(c, 1, old.drive).unwrap();
         assert_eq!(back, old);
         check_invariants(&p);
+    }
+
+    #[test]
+    fn a_new_drive_is_levelled_into_and_makes_room() {
+        // Five full drives of 12 slabs, chunks five wide; a sixth comes.
+        let mut p = filled(2, 16, &[12; 5]);
+        let before = data_slabs(&p);
+        assert_eq!((before, p.stranded_slabs()), (36, 0));
+        assert!(p.level_move().is_none(), "nothing to level in a full pool");
+        let new = p.add_drive(slabs(12), 77).unwrap();
+        assert_eq!((new, p.drives[5].free_slabs()), (5, 12));
+        assert!(p.add_drive(RESERVED_HEAD + RESERVED_TAIL + SLAB - 1, 78).is_err());
+        let mut moves = 0;
+        while let Some((chunk, member, to)) = p.level_move() {
+            let (old, new) = p.move_member(chunk, member, to).unwrap();
+            assert_ne!(old.drive, new.drive);
+            moves += 1;
+            check_invariants(&p);
+        }
+        // Twelve free slabs over six drives: two each.
+        assert_eq!(moves, 10);
+        assert!(p.drives.iter().all(|d| d.free_slabs() == 2));
+        p.fill();
+        check_invariants(&p);
+        // Two chunks six wide: four data slabs each.
+        assert_eq!((data_slabs(&p), p.stranded_slabs()), (before + 8, 0));
+        assert_eq!(p.chunks.last().unwrap().width(), 6);
+    }
+
+    #[test]
+    fn levelling_and_filling_leave_missing_drives_alone() {
+        let mut p = Pool::new(Policy { parity: 2, max_width: 4 }, &[slabs(4); 6]).unwrap();
+        p.alloc_chunk().unwrap();
+        p.drives[5].state = DriveState::Missing;
+        while let Some((chunk, member, to)) = p.level_move() {
+            assert_ne!(to, 5);
+            assert_ne!(p.chunks[chunk as usize].members[member].drive, 5);
+            p.move_member(chunk, member, to).unwrap();
+        }
+        let first = p.chunks.len();
+        p.fill();
+        assert!(p.chunks.len() > first);
+        assert!(p.chunks[first..].iter().all(|c| c.members.iter().all(|m| m.drive != 5)));
     }
 
     #[test]

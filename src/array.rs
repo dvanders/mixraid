@@ -86,6 +86,9 @@ pub enum Error {
     /// or the drive is not there and whole, has no free slab, or
     /// already holds a slab of the chunk.
     CannotMove,
+    /// The drive cannot join the pool: too small for a slab, or the
+    /// pool has as many drives as it can name.
+    CannotAdd,
 }
 
 /// Blocks put right, by what was wrong with them.
@@ -1205,6 +1208,91 @@ impl<D: Dev> Array<D> {
         Ok(moved)
     }
 
+    /// The drive of the pool that `dev` is, if it is one the pool
+    /// still counts on.
+    pub fn member(&self, dev: &D) -> Option<DriveId> {
+        let mut blk = vec![0u8; B];
+        let sb = [0, tail_super(dev.size())].into_iter().find_map(|off| {
+            dev.read(off, &mut blk).ok()?;
+            Superblock::parse(&blk)
+        })?;
+        let d = self.pool.drives.get(sb.index as usize)?;
+        (sb.pool == self.pool.id && d.uuid == sb.uuid && d.state != DriveState::Missing)
+            .then_some(sb.index)
+    }
+
+    /// Takes a new, empty drive into the pool. What it held is gone.
+    /// The pool is no larger for it until `rebalance` has made room.
+    ///
+    /// The drive is the pool's once a pool map that lists it is on the
+    /// drives; a power cut before that leaves a drive the pool does not
+    /// know.
+    pub fn add(&mut self, dev: D) -> Result<DriveId, Error> {
+        self.checkpoint()?;
+        let id = self.pool.drives.len() as DriveId;
+        let uuid = drive_uuid(self.pool.id, id, self.pool.generation + 1);
+        let mut pool = self.pool.clone();
+        if pool.add_drive(dev.size(), uuid) != Ok(id) {
+            return Err(Error::CannotAdd);
+        }
+        let sb = Superblock { pool: pool.id, uuid, index: id }.encode();
+        dev.write(0, &sb).map_err(|_| Error::Io)?;
+        dev.write(tail_super(dev.size()), &sb).map_err(|_| Error::Io)?;
+        // A map that lists the drive must find it saying who it is.
+        dev.flush().map_err(|_| Error::Io)?;
+        self.pool = pool;
+        self.devs.push(Some(dev));
+        self.write_map()?;
+        Ok(id)
+    }
+
+    /// Spreads free space evenly over the drives, one slab move at a
+    /// time, then makes chunks of it, which the device grows by.
+    /// Returns the slabs moved and the chunks made; `each` is told
+    /// after every move how many are done.
+    ///
+    /// Every move and the growth are each all-or-nothing across a power
+    /// cut, and a rebalance that was cut short carries on when asked
+    /// again.
+    pub fn rebalance(&mut self, mut each: impl FnMut(u64)) -> Result<(u64, u64), Error> {
+        let mut moves = 0;
+        while let Some((chunk, member, to)) = self.pool.level_move() {
+            self.move_slab(chunk, member, to)?;
+            moves += 1;
+            each(moves);
+        }
+        Ok((moves, self.grow()?))
+    }
+
+    /// Makes data chunks of the free slabs, as many as fit, at the end
+    /// of the device. Returns how many.
+    fn grow(&mut self) -> Result<u64, Error> {
+        self.checkpoint()?;
+        let first = self.pool.chunks.len();
+        let mut pool = self.pool.clone();
+        pool.fill();
+        if pool.chunks.len() == first {
+            return Ok(0);
+        }
+        // A slab that was used before may hold a bitmap of this pool:
+        // a new chunk has nothing written, and its slabs must say so
+        // before a map names them.
+        let zero = vec![0u8; B];
+        for m in pool.chunks[first..].iter().flat_map(|c| &c.members) {
+            if let Some(dev) = self.writable(m.drive) {
+                dev.write(bitmap_offset(*m), &zero).map_err(|_| Error::Io)?;
+            }
+        }
+        for dev in self.devs.iter().flatten() {
+            dev.flush().map_err(|_| Error::Io)?;
+        }
+        self.pool = pool;
+        self.written.resize(self.pool.chunks.len(), vec![0u64; BITMAP_WORDS]);
+        self.map = AddrMap::new(&self.pool);
+        self.write_map()?;
+        Ok((self.pool.chunks.len() - first) as u64)
+    }
+
     fn written_stripes(&self, chunk: ChunkId) -> Vec<u64> {
         (0..units_per_slab()).filter(|&s| self.is_written(chunk, s)).collect()
     }
@@ -1311,7 +1399,7 @@ impl<D: Dev> Array<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alloc::Policy;
+    use crate::alloc::{Policy, SlabRef};
     use crate::dev::MemDev;
     use crate::layout::{RESERVED_HEAD, RESERVED_TAIL, SLAB};
     use crate::testutil::Rng;
@@ -1864,6 +1952,93 @@ mod tests {
         a.fail_drive(to);
         assert_eq!(a.move_slab(chunk, 0, to), Err(Error::CannotMove));
         assert_eq!(a.pool().chunks[chunk as usize].members, members);
+    }
+
+    #[test]
+    fn a_drive_is_added_and_the_pool_grows() {
+        let (mut a, mut devs, mut model) = mixed(46, 80);
+        let (size, chunks) = (a.size(), a.pool().chunks.len());
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0)), "a full pool has nothing to level");
+        let small = Arc::new(MemDev::new(drive_bytes(1) - BLOCK));
+        assert_eq!(a.add(small), Err(Error::CannotAdd));
+        assert_eq!(a.pool().drives.len(), 6);
+
+        let new = Arc::new(MemDev::new(drive_bytes(6)));
+        assert_eq!(a.member(&new), None);
+        assert_eq!(a.add(new.clone()), Ok(6));
+        devs.push(new.clone());
+        assert_eq!(a.member(&new), Some(6));
+        assert_eq!(a.size(), size, "no larger until there is room for chunks");
+        let mut told = 0;
+        let (moves, made) = a.rebalance(|n| told = n).unwrap();
+        assert!(moves > 0 && made > 0 && told == moves, "{moves} moves, {made} chunks");
+        assert_eq!(a.pool().chunks.len(), chunks + made as usize);
+        assert!(a.size() > size);
+        let free: Vec<u32> = a.pool().drives.iter().map(|d| d.free_slabs()).collect();
+        assert!(free.iter().all(|&f| f == 0), "all of the room is used: {free:?}");
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0)));
+
+        // What was there is there, and the new end reads as zeros
+        // though its slabs held other chunks' data before.
+        model.check(&mut a);
+        let mut buf = vec![1u8; 64 * B];
+        for off in [size, a.size() - buf.len() as u64] {
+            a.read(off, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == 0), "new space at {off}");
+        }
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        assert_eq!(a.stats, Stats::default());
+
+        // Writes all over, the new chunks included; then any two of
+        // the seven drives may go.
+        scribble(&mut a, &mut model, &mut Rng::new(47), 120);
+        assert!(model.0.keys().any(|n| n * BLOCK >= size), "the new space was written");
+        a.flush().unwrap();
+        for x in 0..7 {
+            for y in x..7 {
+                let (mut b, _) = fork(&a, &devs);
+                assert_eq!(b.size(), a.size());
+                b.fail_drive(x);
+                b.fail_drive(y);
+                model.check(&mut b);
+            }
+        }
+        assert_eq!(a.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn a_new_chunk_does_not_believe_an_old_bitmap() {
+        // A power cut at the end of a slab move can leave the freed
+        // slab with the bitmap of the chunk it was in.
+        let (mut a, devs) = roomy(1);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(48), 60);
+        a.flush().unwrap();
+        let chunk = dc(&a, 0);
+        let stale = a.bitmap_block(chunk);
+        let used: Vec<SlabRef> =
+            a.pool().chunks.iter().flat_map(|c| c.members.clone()).collect();
+        for (drive, dev) in devs.iter().enumerate() {
+            for slab in 0..3 {
+                let m = SlabRef { drive: drive as DriveId, slab };
+                if !used.contains(&m) {
+                    dev.write(bitmap_offset(m), &stale).unwrap();
+                }
+            }
+        }
+        let (size, stripes) = (a.size(), a.scrub().stripes);
+        let (_, made) = a.rebalance(|_| ()).unwrap();
+        assert!(made > 0 && a.size() > size);
+        for round in 0..2 {
+            let mut buf = vec![1u8; 64 * B];
+            a.read(size, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == 0), "round {round}");
+            let report = a.scrub();
+            assert_eq!((report.stripes, report.lost.len()), (stripes, 0), "round {round}");
+            a = Array::assemble(devs.clone()).unwrap();
+        }
+        model.check(&mut a);
     }
 
     #[test]

@@ -113,10 +113,41 @@ From then on `new2.img` is drive 2. An interrupted rebuild carries on
 the next time the pool is opened with the new file among the others.
 
 **Careful:** opening a pool without one of its drives (`serve`, `scrub`,
-`status`, `replace`) records that drive as gone. It cannot simply be
+`status`, `replace`, `add`) records that drive as gone. It cannot simply be
 added back afterwards; it has to be rebuilt with `replace`. Name all the
 files unless a drive really is lost. A pool missing more drives than it
 has parity refuses to open.
+
+### 6. Add a drive
+
+Stop the device, then give `add` the new file and the pool's files:
+
+    $ truncate -s 12G new.img
+    $ mixraid add new.img d?.img
+    new.img is drive 5
+    moved 8 slabs
+    8 slabs moved, 2 chunks made
+    ...
+    grown by 7.98 GiB; grow the filesystem once the pool is served
+
+A full pool has no free space next to the new drive's, and a chunk
+needs free slabs on several drives. So `add` first moves slabs from the
+old drives onto the new one until free space is even, then makes chunks
+of what is free. They go at the end of the device, which is that much
+larger the next time it is served. The filesystem does not grow by
+itself:
+
+    # mixraid serve d?.img new.img &
+    # resize2fs /dev/ublkb0          # ext4; xfs_growfs or btrfs
+                                     # filesystem resize for the others
+
+Existing chunks keep their width, so a new drive adds somewhat less
+than its size: in a pool of five equal drives a sixth adds two thirds
+of a drive, not a whole one. Widening the old chunks is not there yet.
+
+Each slab move, and the growth at the end, is all-or-nothing across a
+power cut. If `add` is interrupted, `mixraid rebalance` with every file
+(the new one too) carries on.
 
 ## Commands
 
@@ -126,6 +157,8 @@ has parity refuses to open.
     mixraid stop    N
     mixraid scrub   FILE...
     mixraid replace N NEW FILE...
+    mixraid add     NEW FILE...
+    mixraid rebalance FILE...
     mixraid status  FILE...
 
 ## Durability
@@ -155,10 +188,8 @@ ublk server is Linux-only.
 
 - Real disks: only regular files are accepted (no O_DIRECT yet).
 - Drive write errors are not handled.
-- Adding and removing drives, rebalancing. The primitive under all
-  three, moving one slab of a chunk to another drive safely across a
-  power cut, is in the engine; the commands are not.
-- Scrub and replace while the pool is served.
+- Removing a drive, and widening old chunks after one is added.
+- Scrub, replace and add while the pool is served.
 - More than one thread.
 
 The design, as first drafted, is in `docs/design/index.html`. It
