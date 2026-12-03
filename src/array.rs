@@ -166,7 +166,7 @@ const WAITING_LIMIT: usize = 16 << 20;
 /// stripes its logged writes touch.
 type Group = (Txn, Vec<Whole>, Vec<(ChunkId, u64)>);
 
-/// A whole-stripe write waiting for its intent to be durable.
+/// A whole-stripe write that a transaction's intent announces.
 struct Whole {
     c: Chunk,
     sh: Shape,
@@ -592,6 +592,37 @@ impl<D: Dev> Array<D> {
         self.log.head += blocks;
         self.log.seq += 1;
         self.in_log.extend(stripes);
+        self.hold(txn);
+        if !whole.is_empty() {
+            // What the whole-stripe writes put on the drives waits with
+            // the rest: one log flush then covers every intent since
+            // the last, where a flush for each would cost a request's
+            // worth of time.
+            let mut place = Txn::default();
+            for w in whole {
+                let all = vec![true; w.sh.width];
+                self.store(&w.c, &w.sh, w.s, &w.st, &all, &all, 0..BPU, Some(&mut place));
+                self.unsettled.insert((w.c.id, w.s));
+                if !self.is_written(w.c.id, w.s) {
+                    self.set_written(w.c.id, w.s);
+                    let bitmap = self.bitmap_block(w.c.id);
+                    for m in &w.c.members {
+                        self.put(Some(&mut place), m.drive, bitmap_offset(*m), &bitmap);
+                    }
+                }
+            }
+            self.csum_pending.borrow_mut().clear();
+            self.hold(place);
+        }
+        if self.waiting_bytes > WAITING_LIMIT {
+            self.sync_log()?;
+        }
+        Ok(())
+    }
+
+    /// Keeps a transaction's writes in memory until the log is durable
+    /// up to here; reads see them meanwhile.
+    fn hold(&mut self, txn: Txn) {
         for e in &txn.extents {
             for (i, blk) in e.data.chunks(B).enumerate() {
                 self.waiting_blocks.insert((e.drive, e.off + (i * B) as u64), blk.to_vec());
@@ -599,26 +630,6 @@ impl<D: Dev> Array<D> {
             self.waiting_bytes += e.data.len();
         }
         self.waiting.push(txn);
-        if whole.is_empty() {
-            if self.waiting_bytes > WAITING_LIMIT {
-                self.sync_log()?;
-            }
-            return Ok(());
-        }
-        self.sync_log()?;
-        for w in whole {
-            let all = vec![true; w.sh.width];
-            self.store(&w.c, &w.sh, w.s, &w.st, &all, &all, 0..BPU, None);
-            self.unsettled.insert((w.c.id, w.s));
-            if !self.is_written(w.c.id, w.s) {
-                self.set_written(w.c.id, w.s);
-                let bitmap = self.bitmap_block(w.c.id);
-                for m in &w.c.members {
-                    self.put(None, m.drive, bitmap_offset(*m), &bitmap);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Makes the log durable and writes in place what was waiting on
@@ -963,7 +974,9 @@ impl<D: Dev> Array<D> {
         let member = sh.member(s, slot);
         let at = c.members[member];
         let mut unit = vec![0u8; SU];
-        self.readable(at.drive)?.read(unit_offset(at, s), &mut unit).ok()?;
+        // Through `rd`: the checksums below are read that way too, and
+        // both must show writes that are still waiting.
+        self.rd(at.drive, self.readable(at.drive)?, unit_offset(at, s), &mut unit).ok()?;
         let expect = expected(&self.csum_copies(c, sh, member, s));
         let sums = csums_of(&unit);
         (0..BPU).all(|b| expect[b].accepts(sums[b])).then_some(unit)
@@ -1464,9 +1477,10 @@ mod tests {
     }
 
     /// The same array on copies of the drives, to break in another way.
-    fn fork(a: &Array<Arc<MemDev>>, devs: &Devs) -> (Array<Arc<MemDev>>, Devs) {
+    fn fork(a: &mut Array<Arc<MemDev>>, devs: &Devs) -> (Array<Arc<MemDev>>, Devs) {
+        // What is still waiting in memory belongs on the copies too.
+        a.flush().unwrap();
         let devs: Devs = devs.iter().map(|d| Arc::new(d.fork())).collect();
-        let _ = a;
         (Array::assemble(devs.clone()).unwrap(), devs)
     }
 
@@ -1540,10 +1554,10 @@ mod tests {
 
     #[test]
     fn survives_any_two_drives() {
-        let (a, devs, model) = mixed(12, 120);
+        let (mut a, devs, model) = mixed(12, 120);
         for x in 0..MIXED.len() {
             for y in x..MIXED.len() {
-                let (mut b, _) = fork(&a, &devs);
+                let (mut b, _) = fork(&mut a, &devs);
                 b.fail_drive(x as DriveId);
                 b.fail_drive(y as DriveId);
                 model.check(&mut b);
@@ -1653,6 +1667,7 @@ mod tests {
         devs[0].set_drop_writes(true);
         let new = vec![2u8; 2 * SU];
         a.write(0, &new).unwrap();
+        a.flush().unwrap();
         devs[0].set_drop_writes(false);
         model.write(0, &new);
         model.check(&mut a);
@@ -1890,7 +1905,7 @@ mod tests {
         let mut model = Model::default();
         scribble(&mut a, &mut model, &mut Rng::new(42), 80);
         model.check(&mut a);
-        let (mut b, _) = fork(&a, &devs);
+        let (mut b, _) = fork(&mut a, &devs);
         b.fail_drive(0);
         b.fail_drive(3);
         model.check(&mut b);
@@ -1926,7 +1941,7 @@ mod tests {
         a.flush().unwrap();
         for x in 0..6 {
             for y in x..6 {
-                let (mut b, _) = fork(&a, &devs);
+                let (mut b, _) = fork(&mut a, &devs);
                 assert_eq!(b.pool().chunks[chunk as usize].members[1], new, "the map is on disk");
                 b.fail_drive(x);
                 b.fail_drive(y);
@@ -2013,7 +2028,7 @@ mod tests {
         a.flush().unwrap();
         for x in 0..7 {
             for y in x..7 {
-                let (mut b, _) = fork(&a, &devs);
+                let (mut b, _) = fork(&mut a, &devs);
                 assert_eq!(b.size(), a.size());
                 b.fail_drive(x);
                 b.fail_drive(y);
@@ -2071,6 +2086,7 @@ mod tests {
         assert_eq!(b.scrub().stripes, 0);
         let mut fresh = Model::default();
         scribble(&mut b, &mut fresh, &mut Rng::new(29), 40);
+        b.flush().unwrap();
         drop(b);
         let mut c = Array::assemble(devs.clone()).unwrap();
         assert_eq!(c.pool().id, 0xB0B);
@@ -2098,7 +2114,7 @@ mod tests {
         scribble(&mut a, &mut model, &mut Rng::new(20), 150);
         model.check(&mut a);
         for d in 0..3 {
-            let (mut b, _) = fork(&a, &devs);
+            let (mut b, _) = fork(&mut a, &devs);
             b.fail_drive(d);
             model.check(&mut b);
         }
