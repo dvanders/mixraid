@@ -1,0 +1,13 @@
+[package]
+name = "mixraid"
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Checksummed double-parity array for mixed-size drives, served through ublk"
+publish = false
+
+[dependencies]
+
+# The fault tests push gigabytes through table-driven parity.
+[profile.test]
+opt-level = 2
