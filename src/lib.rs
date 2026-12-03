@@ -4,3 +4,8 @@
 //! plain logic, with no I/O of its own, so that it can be driven by a
 //! simulator before it is driven by ublk.
 
+pub mod alloc;
+pub mod layout;
+pub mod size;
+#[cfg(test)]
+mod testutil;

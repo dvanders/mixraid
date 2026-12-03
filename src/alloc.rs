@@ -1,0 +1,420 @@
+//! The slab allocator: which slabs of which drives make up each chunk.
+//!
+//! A chunk is one slab from each of `width` different drives; `parity` of
+//! them hold parity and the rest data. A new chunk takes a slab from the
+//! drives with the most free slabs, as many as `max_width` allows, so
+//! chunks start wide and narrow as the small drives fill.
+
+use crate::layout;
+
+pub type DriveId = u16;
+pub type ChunkId = u32;
+
+/// Copies of every log record, each on a different drive.
+pub const LOG_COPIES: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabRef {
+    pub drive: DriveId,
+    pub slab: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkKind {
+    /// Data and parity, `parity` members' worth of the latter.
+    Parity { parity: u8 },
+    /// The write-ahead log: every member holds the same bytes.
+    Log,
+}
+
+#[derive(Clone, Debug)]
+pub struct Chunk {
+    pub id: ChunkId,
+    pub kind: ChunkKind,
+    pub members: Vec<SlabRef>,
+}
+
+impl Chunk {
+    pub fn width(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Bytes of the block device this chunk provides (none for the log).
+    pub fn data_bytes(&self) -> u64 {
+        match self.kind {
+            ChunkKind::Parity { parity } => {
+                (self.width() - parity as usize) as u64 * layout::slab_payload()
+            }
+            ChunkKind::Log => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveState {
+    /// Holds everything it should.
+    Ok = 0,
+    /// A replacement being filled: written to, not yet read from.
+    Rebuilding = 1,
+    /// Gone. If it turns up again it is stale and is not used.
+    Missing = 2,
+}
+
+impl DriveState {
+    pub fn from_u8(v: u8) -> Option<DriveState> {
+        [DriveState::Ok, DriveState::Rebuilding, DriveState::Missing].into_iter().find(|s| *s as u8 == v)
+    }
+}
+
+/// The identity a drive in slot `index` of pool `pool` is given; `salt`
+/// tells a replacement from the drive it replaces.
+pub fn drive_uuid(pool: u64, index: DriveId, salt: u64) -> u64 {
+    let mut x = pool ^ (index as u64) << 48 ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ x >> 31
+}
+
+#[derive(Clone, Debug)]
+pub struct Drive {
+    pub id: DriveId,
+    pub bytes: u64,
+    pub uuid: u64,
+    pub state: DriveState,
+    /// Free slab numbers, highest first, so `pop` hands out the lowest.
+    free: Vec<u32>,
+    slabs: u32,
+}
+
+impl Drive {
+    pub fn slabs(&self) -> u32 {
+        self.slabs
+    }
+    pub fn free_slabs(&self) -> u32 {
+        self.free.len() as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// Parity members per chunk: 1 or 2.
+    pub parity: u8,
+    /// Widest chunk to build. Wider costs less parity but involves more
+    /// drives in each write and rebuild.
+    pub max_width: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy { parity: 2, max_width: 16 }
+    }
+}
+
+impl Policy {
+    /// The narrowest chunk: one data member plus the parity, a mirror.
+    pub fn min_width(&self) -> usize {
+        self.parity as usize + 1
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if !(1..=2).contains(&self.parity) {
+            return Err("parity must be 1 or 2".into());
+        }
+        if self.max_width < self.min_width() {
+            return Err(format!(
+                "max width {} is below the minimum of {} for parity {}",
+                self.max_width,
+                self.min_width(),
+                self.parity
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Pool {
+    /// Tells this pool's drives and blocks from any other's.
+    pub id: u64,
+    /// Counts versions of the pool map.
+    pub generation: u64,
+    pub policy: Policy,
+    pub drives: Vec<Drive>,
+    pub chunks: Vec<Chunk>,
+}
+
+impl Pool {
+    pub fn new(policy: Policy, drive_bytes: &[u64]) -> Result<Pool, String> {
+        policy.check()?;
+        if drive_bytes.len() > DriveId::MAX as usize {
+            return Err("too many drives".into());
+        }
+        let drives = drive_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &bytes)| {
+                let slabs = u32::try_from(layout::slabs_on(bytes))
+                    .map_err(|_| format!("drive {i} is too large"))?;
+                Ok(Drive {
+                    id: i as DriveId,
+                    bytes,
+                    uuid: drive_uuid(0, i as DriveId, 0),
+                    state: DriveState::Ok,
+                    free: (0..slabs).rev().collect(),
+                    slabs,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Pool { id: 0, generation: 0, policy, drives, chunks: Vec::new() })
+    }
+
+    /// Gives the pool its identity, and its drives theirs.
+    pub fn with_id(mut self, id: u64) -> Pool {
+        self.id = id;
+        for d in &mut self.drives {
+            d.uuid = drive_uuid(id, d.id, 0);
+        }
+        self
+    }
+
+    /// A pool as its map on disk describes it. Slabs in no chunk are
+    /// free.
+    pub fn from_parts(
+        policy: Policy,
+        id: u64,
+        generation: u64,
+        drives: Vec<(u64, u64, DriveState)>,
+        chunks: Vec<(ChunkKind, Vec<SlabRef>)>,
+    ) -> Result<Pool, String> {
+        let sizes: Vec<u64> = drives.iter().map(|d| d.1).collect();
+        let mut pool = Pool::new(policy, &sizes)?;
+        pool.id = id;
+        pool.generation = generation;
+        for (d, (uuid, _, state)) in pool.drives.iter_mut().zip(&drives) {
+            d.uuid = *uuid;
+            d.state = *state;
+        }
+        let mut used: Vec<Vec<bool>> =
+            pool.drives.iter().map(|d| vec![false; d.slabs as usize]).collect();
+        for (i, (kind, members)) in chunks.into_iter().enumerate() {
+            let mut on = std::collections::HashSet::new();
+            for m in &members {
+                let slot = used
+                    .get_mut(m.drive as usize)
+                    .and_then(|u| u.get_mut(m.slab as usize))
+                    .ok_or("a chunk names a slab that does not exist")?;
+                if std::mem::replace(slot, true) || !on.insert(m.drive) {
+                    return Err("a slab or a drive is used twice".into());
+                }
+            }
+            let fits = match kind {
+                ChunkKind::Log => members.len() == LOG_COPIES,
+                ChunkKind::Parity { parity } => {
+                    parity == policy.parity && members.len() > parity as usize
+                }
+            };
+            if !fits {
+                return Err("a chunk has the wrong shape".into());
+            }
+            pool.chunks.push(Chunk { id: i as ChunkId, kind, members });
+        }
+        for (d, used) in pool.drives.iter_mut().zip(&used) {
+            d.free.retain(|&s| !used[s as usize]);
+        }
+        Ok(pool)
+    }
+
+    /// Takes one slab from each of the `want` drives with the most free
+    /// slabs (ties to the lower id), or from fewer if fewer have any, but
+    /// never fewer than `min`. Nothing is taken on failure.
+    fn take(&mut self, min: usize, want: usize, kind: ChunkKind) -> Option<ChunkId> {
+        let mut order: Vec<usize> =
+            (0..self.drives.len()).filter(|&i| !self.drives[i].free.is_empty()).collect();
+        if order.len() < min {
+            return None;
+        }
+        order.sort_by_key(|&i| (std::cmp::Reverse(self.drives[i].free.len()), i));
+        order.truncate(want);
+        // Members in drive order: the chunk's layout should not depend on
+        // how full each drive happened to be.
+        order.sort_unstable();
+        let members = order
+            .into_iter()
+            .map(|i| {
+                let d = &mut self.drives[i];
+                SlabRef { drive: d.id, slab: d.free.pop().expect("filtered on free") }
+            })
+            .collect();
+        let id = self.chunks.len() as ChunkId;
+        self.chunks.push(Chunk { id, kind, members });
+        Some(id)
+    }
+
+    /// One more data chunk, or `None` when too few drives have space.
+    pub fn alloc_chunk(&mut self) -> Option<ChunkId> {
+        let p = self.policy;
+        self.take(p.min_width(), p.max_width, ChunkKind::Parity { parity: p.parity })
+    }
+
+    /// Sets aside `slabs` slabs of log, each mirrored on `LOG_COPIES`
+    /// drives.
+    pub fn alloc_log(&mut self, slabs: u32) -> Result<(), String> {
+        for _ in 0..slabs {
+            self.take(LOG_COPIES, LOG_COPIES, ChunkKind::Log)
+                .ok_or_else(|| format!("the log needs {LOG_COPIES} drives with free space"))?;
+        }
+        Ok(())
+    }
+
+    /// Allocates data chunks until no more fit.
+    pub fn fill(&mut self) {
+        while self.alloc_chunk().is_some() {}
+    }
+
+    pub fn data_bytes(&self) -> u64 {
+        self.chunks.iter().map(Chunk::data_bytes).sum()
+    }
+
+    pub fn raw_bytes(&self) -> u64 {
+        self.drives.iter().map(|d| d.bytes).sum()
+    }
+
+    /// Slabs no chunk can use: free, but on too few drives.
+    pub fn stranded_slabs(&self) -> u64 {
+        self.drives.iter().map(|d| d.free.len() as u64).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{slab_payload, RESERVED_HEAD, RESERVED_TAIL, SLAB};
+    use std::collections::HashSet;
+
+    /// A drive that provides exactly `n` slabs.
+    fn slabs(n: u64) -> u64 {
+        n * SLAB + RESERVED_HEAD + RESERVED_TAIL
+    }
+
+    fn filled(parity: u8, max_width: usize, sizes: &[u64]) -> Pool {
+        let drives: Vec<u64> = sizes.iter().map(|&n| slabs(n)).collect();
+        let mut p = Pool::new(Policy { parity, max_width }, &drives).unwrap();
+        p.fill();
+        p
+    }
+
+    fn data_slabs(p: &Pool) -> u64 {
+        p.data_bytes() / slab_payload()
+    }
+
+    /// No slab is used twice, no chunk has two slabs on one drive, and
+    /// every slab is either in a chunk or free.
+    fn check_invariants(p: &Pool) {
+        let mut seen = HashSet::new();
+        for c in &p.chunks {
+            let drives: HashSet<_> = c.members.iter().map(|m| m.drive).collect();
+            assert_eq!(drives.len(), c.width(), "chunk {} repeats a drive", c.id);
+            for m in &c.members {
+                assert!(m.slab < p.drives[m.drive as usize].slabs());
+                assert!(seen.insert((m.drive, m.slab)), "slab used twice");
+            }
+            match c.kind {
+                ChunkKind::Parity { parity } => {
+                    assert!(c.width() > parity as usize);
+                    assert!(c.width() <= p.policy.max_width);
+                }
+                ChunkKind::Log => assert_eq!(c.width(), LOG_COPIES),
+            }
+        }
+        let total: u64 = p.drives.iter().map(|d| d.slabs() as u64).sum();
+        assert_eq!(seen.len() as u64 + p.stranded_slabs(), total);
+    }
+
+    #[test]
+    fn equal_drives_lose_exactly_the_parity() {
+        let p = filled(2, 16, &[100; 6]);
+        check_invariants(&p);
+        assert_eq!(data_slabs(&p), 400);
+        assert_eq!(p.stranded_slabs(), 0);
+        let p = filled(1, 16, &[100; 6]);
+        assert_eq!(data_slabs(&p), 500);
+    }
+
+    #[test]
+    fn the_design_example() {
+        // 12, 12, 12, 8, 8 and 4 TB, in units of 1 slab per TB.
+        let sizes = [12, 12, 12, 8, 8, 4];
+        let p = filled(2, 16, &sizes);
+        check_invariants(&p);
+        assert_eq!(data_slabs(&p), 32); // total minus the two largest
+        assert_eq!(p.stranded_slabs(), 0);
+        let p = filled(1, 16, &sizes);
+        assert_eq!(data_slabs(&p), 44); // total minus the largest
+    }
+
+    #[test]
+    fn a_lopsided_pool_strands_space() {
+        // Two drives cannot hold a double-parity chunk at all.
+        let p = filled(2, 16, &[10, 10]);
+        assert_eq!(p.chunks.len(), 0);
+        assert_eq!(p.stranded_slabs(), 20);
+        // One big drive among small ones: only as many chunks as the
+        // small drives allow.
+        let p = filled(2, 16, &[100, 5, 5]);
+        check_invariants(&p);
+        assert_eq!(data_slabs(&p), 5);
+        assert_eq!(p.stranded_slabs(), 95);
+    }
+
+    #[test]
+    fn max_width_is_respected_and_uses_the_fullest_drives() {
+        let p = filled(2, 4, &[10; 6]);
+        check_invariants(&p);
+        assert!(p.chunks.iter().all(|c| c.width() <= 4));
+        // 60 slabs in chunks of 4, two of them data.
+        assert_eq!(data_slabs(&p), 30);
+    }
+
+    #[test]
+    fn the_log_is_on_three_drives() {
+        let drives: Vec<u64> = [10, 10, 10, 10].iter().map(|&n| slabs(n)).collect();
+        let mut p = Pool::new(Policy::default(), &drives).unwrap();
+        p.alloc_log(4).unwrap();
+        p.fill();
+        check_invariants(&p);
+        assert_eq!(p.chunks.iter().filter(|c| c.kind == ChunkKind::Log).count(), 4);
+        // 40 slabs, 12 in the log, 28 in width-4 chunks.
+        assert_eq!(data_slabs(&p), 14);
+        let mut two = Pool::new(Policy::default(), &drives[..2]).unwrap();
+        assert!(two.alloc_log(1).is_err());
+    }
+
+    #[test]
+    fn bad_policies_are_refused() {
+        assert!(Pool::new(Policy { parity: 3, max_width: 8 }, &[]).is_err());
+        assert!(Pool::new(Policy { parity: 2, max_width: 2 }, &[]).is_err());
+    }
+
+    /// Many random pools: the invariants hold, and nothing more could
+    /// have been allocated.
+    #[test]
+    fn random_pools() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let n = 1 + next(9) as usize;
+            let sizes: Vec<u64> = (0..n).map(|_| next(40)).collect();
+            let parity = 1 + next(2) as u8;
+            let max_width = parity as usize + 1 + next(8) as usize;
+            let p = filled(parity, max_width, &sizes);
+            check_invariants(&p);
+            let with_space = p.drives.iter().filter(|d| d.free_slabs() > 0).count();
+            assert!(with_space < p.policy.min_width(), "stopped early: {sizes:?}");
+        }
+    }
+}
