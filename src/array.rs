@@ -168,6 +168,13 @@ const WAITING_LIMIT: usize = 16 << 20;
 const CSUM_CACHE_BLOCKS: usize = 16 << 10;
 /// The longest single write when waiting blocks go to their drives.
 const APPLY_RUN: usize = 4 << 20;
+/// Partial stripes held back in the hope of the rest: at most this
+/// many, then all go to the log.
+const OPEN_STRIPES: usize = 64;
+/// Stripe units read ahead and kept at most: 64 MiB.
+const AHEAD_UNITS: usize = 1024;
+/// Stripes read ahead at a time by scrub, rebuild and slab moves.
+const AHEAD_STRIPES: usize = 64;
 
 /// A transaction, the whole-stripe writes its intents announce, and the
 /// stripes its logged writes touch.
@@ -179,6 +186,49 @@ struct Whole {
     sh: Shape,
     s: u64,
     st: Stripe,
+}
+
+/// Part of a stripe's data, written but not yet given to the log or
+/// the drives: if the rest of the stripe follows, as it does in a
+/// stream of writes, the stripe is written whole, with nothing read
+/// back to work its parity out.
+struct Partial {
+    /// The stripe's data, as far as it has been written.
+    data: Vec<u8>,
+    /// Which of its blocks have been.
+    have: Vec<bool>,
+    missing: usize,
+}
+
+impl Partial {
+    fn new(stripe_bytes: usize) -> Partial {
+        let blocks = stripe_bytes / B;
+        Partial { data: vec![0u8; stripe_bytes], have: vec![false; blocks], missing: blocks }
+    }
+
+    fn put(&mut self, within: usize, src: &[u8]) {
+        self.data[within..within + src.len()].copy_from_slice(src);
+        for have in &mut self.have[within / B..(within + src.len()) / B] {
+            self.missing -= usize::from(!std::mem::replace(have, true));
+        }
+    }
+
+    /// The runs of blocks that have been written: where each starts
+    /// in the stripe, and its bytes.
+    fn runs(&self) -> Vec<(usize, &[u8])> {
+        let mut runs = Vec::new();
+        let mut b = 0;
+        while b < self.have.len() {
+            let start = b;
+            while b < self.have.len() && self.have[b] == self.have[start] {
+                b += 1;
+            }
+            if self.have[start] {
+                runs.push((start * B, &self.data[start * B..b * B]));
+            }
+        }
+        runs
+    }
 }
 
 /// One stripe in memory: a unit per slot, data first, then P, then Q.
@@ -240,10 +290,16 @@ pub struct Array<D: Dev> {
     /// Logged transactions not yet written in place, oldest first, and
     /// the newest image of each of their blocks by drive and offset.
     waiting: Vec<Txn>,
+    /// Stripes written in part and held back, by chunk and stripe. A
+    /// power cut loses them, as it may any write not yet flushed.
+    open: std::collections::BTreeMap<(ChunkId, u64), Partial>,
     /// Drives that refused a write or a flush and are to be given up.
     sick: RefCell<Vec<DriveId>>,
     /// Giving up drives is under way.
     evicting: bool,
+    /// Stripe units read ahead of their use, by drive and offset, as
+    /// they were on the drives; any write to a drive empties this.
+    ahead: RefCell<HashMap<(DriveId, u64), Vec<u8>>>,
     /// Checksum blocks as they are on the drives, by drive and offset,
     /// so that a read need not fetch three of them for every unit.
     csum_cache: RefCell<HashMap<(DriveId, u64), Vec<u8>>>,
@@ -295,9 +351,11 @@ impl<D: Dev> Array<D> {
             in_log: HashSet::new(),
             csum_pending: RefCell::new(HashMap::new()),
             waiting: Vec::new(),
+            open: std::collections::BTreeMap::new(),
             sick: RefCell::new(Vec::new()),
             evicting: false,
             csum_cache: RefCell::new(HashMap::new()),
+            ahead: RefCell::new(HashMap::new()),
             waiting_blocks: HashMap::new(),
             waiting_bytes: 0,
             log,
@@ -443,10 +501,11 @@ impl<D: Dev> Array<D> {
         let at = map_area(self.pool.generation);
         // A drive that will not take the map is one to give up; the
         // map is on the drives if it is whole on any of them.
-        let drives = 0..self.devs.len() as DriveId;
-        let took: Vec<DriveId> = drives.filter(|&d| self.dw(d, at, &bytes)).collect();
-        // Every one of them is flushed, not only the first that works.
-        if took.into_iter().filter(|&d| self.df(d)).count() == 0 {
+        let drives: Vec<DriveId> =
+            (0..self.devs.len() as DriveId).filter(|&d| self.writable(d).is_some()).collect();
+        let took = self.write_many(drives.iter().map(|&d| (d, at, &bytes[..])).collect());
+        let took: Vec<DriveId> = drives.into_iter().zip(took).filter(|t| t.1).map(|t| t.0).collect();
+        if !self.flush_many(took).contains(&true) {
             return Err(Error::Io);
         }
         self.map_stale = false;
@@ -548,13 +607,13 @@ impl<D: Dev> Array<D> {
     /// one must be, and none may fail.
     fn log_write(&self, at: u64, data: &[u8]) -> Result<(), Error> {
         for (id, within, range) in self.log_pieces(at, (data.len() / B) as u64) {
-            let mut copies = 0;
-            for m in &self.pool.chunks[id as usize].members {
-                if self.dw(m.drive, slab_offset(*m) + within * BLOCK, &data[range.clone()]) {
-                    copies += 1;
-                }
-            }
-            if copies == 0 {
+            let copies = self.pool.chunks[id as usize]
+                .members
+                .iter()
+                .filter(|m| self.writable(m.drive).is_some())
+                .map(|m| (m.drive, slab_offset(*m) + within * BLOCK, &data[range.clone()]))
+                .collect();
+            if !self.write_many(copies).contains(&true) {
                 return Err(Error::Io);
             }
         }
@@ -564,7 +623,8 @@ impl<D: Dev> Array<D> {
     fn log_flush(&self) -> Result<(), Error> {
         for &id in &self.log.chunks {
             let members = &self.pool.chunks[id as usize].members;
-            if members.iter().filter(|m| self.df(m.drive)).count() == 0 {
+            let there = members.iter().map(|m| m.drive).filter(|&d| self.writable(d).is_some());
+            if !self.flush_many(there.collect()).contains(&true) {
                 return Err(Error::Io);
             }
         }
@@ -661,6 +721,30 @@ impl<D: Dev> Array<D> {
         self.evict()
     }
 
+    /// Stores units and checksums of a stripe without the log, for a
+    /// rebuild or a slab move, whose targets nobody relies on until
+    /// they are whole. The blocks wait with the others and reach the
+    /// drives in long runs, each checksum block once however many
+    /// stripes share it.
+    fn store_soon(
+        &mut self,
+        c: &Chunk,
+        sh: &Shape,
+        s: u64,
+        st: &Stripe,
+        units: &[bool],
+        csums: &[bool],
+    ) -> Result<(), Error> {
+        let mut blocks = Txn::default();
+        self.store(c, sh, s, st, units, csums, 0..BPU, Some(&mut blocks));
+        self.csum_pending.borrow_mut().clear();
+        self.hold(blocks);
+        if self.waiting_bytes > WAITING_LIMIT {
+            self.sync_log()?;
+        }
+        Ok(())
+    }
+
     /// Keeps a transaction's writes in memory until the log is durable
     /// up to here; reads see them meanwhile.
     fn hold(&mut self, txn: Txn) {
@@ -690,24 +774,160 @@ impl<D: Dev> Array<D> {
         self.waiting_bytes = 0;
         let mut blocks: Vec<((DriveId, u64), Vec<u8>)> = self.waiting_blocks.drain().collect();
         blocks.sort_unstable_by_key(|b| b.0);
-        let mut run: Vec<u8> = Vec::new();
-        let mut at = (0, 0);
+        let mut runs: Vec<(DriveId, u64, Vec<u8>)> = Vec::new();
         for ((drive, off), data) in blocks {
-            if run.is_empty() || drive != at.0 || off != at.1 + run.len() as u64 || run.len() >= APPLY_RUN {
-                self.place(at.0, at.1, &run);
-                run.clear();
-                at = (drive, off);
+            match runs.last_mut() {
+                Some((d, start, run))
+                    if *d == drive && *start + run.len() as u64 == off && run.len() < APPLY_RUN =>
+                {
+                    run.extend_from_slice(&data)
+                }
+                _ => runs.push((drive, off, data)),
             }
-            run.extend_from_slice(&data);
         }
-        self.place(at.0, at.1, &run);
+        self.write_many(runs.iter().map(|(d, off, run)| (*d, *off, &run[..])).collect());
         self.evict()
     }
 
-    fn place(&self, drive: DriveId, off: u64, data: &[u8]) {
-        if !data.is_empty() {
-            self.dw(drive, off, data);
+    /// A read from the drive itself, or of a unit read ahead.
+    fn fetch(&self, drive: DriveId, dev: &D, off: u64, buf: &mut [u8]) -> Result<(), crate::dev::IoError> {
+        if buf.len() == SU {
+            if let Some(unit) = self.ahead.borrow().get(&(drive, off)) {
+                buf.copy_from_slice(unit);
+                return Ok(());
+            }
         }
+        dev.read(off, buf)
+    }
+
+    /// Reads these stripe units ahead: each drive's in the order of the
+    /// drive, neighbours in one read, and the drives at the same time
+    /// if they can be. A run that cannot be read is left for whoever
+    /// wants its units to read one by one.
+    fn read_ahead(&self, mut units: Vec<(DriveId, u64)>) {
+        if self.ahead.borrow().len() > AHEAD_UNITS {
+            self.ahead.borrow_mut().clear();
+        }
+        units.retain(|&(d, _)| self.readable(d).is_some());
+        units.retain(|u| !self.ahead.borrow().contains_key(u));
+        if units.is_empty() {
+            return;
+        }
+        units.sort_unstable();
+        units.dedup();
+        let mut runs: Vec<(DriveId, u64, Vec<u8>)> = Vec::new();
+        for (drive, off) in units {
+            match runs.last_mut() {
+                Some((d, start, buf))
+                    if *d == drive && *start + buf.len() as u64 == off && buf.len() < APPLY_RUN =>
+                {
+                    buf.resize(buf.len() + SU, 0)
+                }
+                _ => runs.push((drive, off, vec![0u8; SU])),
+            }
+        }
+        let jobs: Vec<(DriveId, u64, &mut [u8])> =
+            runs.iter_mut().map(|(d, off, buf)| (*d, *off, &mut buf[..])).collect();
+        let ok = self.on_drives(jobs, |dev, off, buf| dev.read(off, buf).is_ok());
+        let mut ahead = self.ahead.borrow_mut();
+        for ((drive, start, buf), ok) in runs.iter().zip(ok) {
+            if ok {
+                for (i, unit) in buf.chunks(SU).enumerate() {
+                    ahead.insert((*drive, start + (i * SU) as u64), unit.to_vec());
+                }
+            }
+        }
+    }
+
+    /// Reads ahead every unit of these stripes of a chunk.
+    fn read_ahead_stripes(&self, c: &Chunk, stripes: &[u64]) {
+        self.ahead.borrow_mut().clear();
+        let units = stripes
+            .iter()
+            .flat_map(|&s| c.members.iter().map(move |m| (m.drive, unit_offset(*m, s))))
+            .collect();
+        self.read_ahead(units);
+    }
+
+    /// Runs `job` on each of `jobs`: a drive, an offset and something
+    /// to read into or write from. Jobs for one drive run in the order
+    /// given; if the drives can be used at once, each drive's run on a
+    /// thread of their own. Says which succeeded; a drive that is not
+    /// there fails its jobs.
+    fn on_drives<T: Send>(
+        &self,
+        jobs: Vec<(DriveId, u64, T)>,
+        job: impl Fn(&D, u64, T) -> bool + Sync,
+    ) -> Vec<bool> {
+        let mut done = vec![false; jobs.len()];
+        let mut by_drive: Vec<Vec<(usize, u64, T)>> = self.devs.iter().map(|_| Vec::new()).collect();
+        let mut order = Vec::new();
+        for (i, (drive, off, t)) in jobs.into_iter().enumerate() {
+            order.push((drive, i));
+            by_drive[drive as usize].push((i, off, t));
+        }
+        let busy = by_drive.iter().filter(|j| !j.is_empty()).count();
+        let together = busy > 1 && self.devs.iter().flatten().all(|d| d.parallel());
+        if together {
+            let job = &job;
+            let results: Vec<Vec<(usize, bool)>> = std::thread::scope(|scope| {
+                let threads: Vec<_> = by_drive
+                    .into_iter()
+                    .zip(&self.devs)
+                    .filter(|(jobs, _)| !jobs.is_empty())
+                    .map(|(jobs, dev)| {
+                        scope.spawn(move || {
+                            jobs.into_iter()
+                                .map(|(i, off, t)| (i, dev.as_ref().is_some_and(|dev| job(dev, off, t))))
+                                .collect()
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().expect("a drive's thread")).collect()
+            });
+            for (i, ok) in results.into_iter().flatten() {
+                done[i] = ok;
+            }
+        } else {
+            // In the order given, as the tests that count operations
+            // expect.
+            let mut by_drive: Vec<std::collections::VecDeque<(usize, u64, T)>> =
+                by_drive.into_iter().map(Into::into).collect();
+            for (drive, _) in order {
+                let (i, off, t) = by_drive[drive as usize].pop_front().expect("one job each");
+                done[i] = self.devs[drive as usize].as_ref().is_some_and(|dev| job(dev, off, t));
+            }
+        }
+        done
+    }
+
+    /// Writes to several drives, at once if they can be. A drive that
+    /// refuses is noted as one to give up. Says which writes are on
+    /// their drives.
+    fn write_many(&self, writes: Vec<(DriveId, u64, &[u8])>) -> Vec<bool> {
+        self.ahead.borrow_mut().clear();
+        let ok = self.on_drives(writes.clone(), |dev, off, data| dev.write(off, data).is_ok());
+        for (&(drive, off, data), &ok) in writes.iter().zip(&ok) {
+            if ok {
+                self.remember(drive, off, data);
+            } else if self.writable(drive).is_some() {
+                self.sick.borrow_mut().push(drive);
+            }
+        }
+        ok
+    }
+
+    /// Flushes these drives, at once if they can be; as `write_many`
+    /// for one that refuses.
+    fn flush_many(&self, drives: Vec<DriveId>) -> Vec<bool> {
+        let jobs = drives.iter().map(|&d| (d, 0, ())).collect();
+        let ok = self.on_drives(jobs, |dev, _, ()| dev.flush().is_ok());
+        for (&drive, &ok) in drives.iter().zip(&ok) {
+            if !ok && self.writable(drive).is_some() {
+                self.sick.borrow_mut().push(drive);
+            }
+        }
+        ok
     }
 
     /// Writes to a drive, if it is there. A drive that refuses is noted
@@ -715,6 +935,7 @@ impl<D: Dev> Array<D> {
     /// answer.
     fn dw(&self, drive: DriveId, off: u64, data: &[u8]) -> bool {
         let Some(dev) = self.writable(drive) else { return false };
+        self.ahead.borrow_mut().clear();
         if dev.write(off, data).is_err() {
             self.sick.borrow_mut().push(drive);
             return false;
@@ -723,20 +944,9 @@ impl<D: Dev> Array<D> {
         true
     }
 
-    /// Flushes a drive, if it is there; as `dw` for one that refuses.
-    fn df(&self, drive: DriveId) -> bool {
-        let Some(dev) = self.writable(drive) else { return false };
-        if dev.flush().is_err() {
-            self.sick.borrow_mut().push(drive);
-            return false;
-        }
-        true
-    }
-
     fn flush_drives(&self) {
-        for d in 0..self.devs.len() {
-            self.df(d as DriveId);
-        }
+        let there = (0..self.devs.len() as DriveId).filter(|&d| self.writable(d).is_some());
+        self.flush_many(there.collect());
     }
 
     /// Gives up every drive that has refused a write or a flush: what
@@ -795,12 +1005,12 @@ impl<D: Dev> Array<D> {
     /// A drive read that sees the writes still waiting for the log.
     fn rd(&self, drive: DriveId, dev: &D, off: u64, buf: &mut [u8]) -> Result<(), crate::dev::IoError> {
         if self.waiting_blocks.is_empty() {
-            return dev.read(off, buf);
+            return self.fetch(drive, dev, off, buf);
         }
         let at = |i: usize| (drive, off + (i * B) as u64);
         let n = buf.len() / B;
         if !(0..n).all(|i| self.waiting_blocks.contains_key(&at(i))) {
-            dev.read(off, buf)?;
+            self.fetch(drive, dev, off, buf)?;
         }
         for (i, blk) in buf.chunks_mut(B).enumerate() {
             if let Some(w) = self.waiting_blocks.get(&at(i)) {
@@ -812,6 +1022,7 @@ impl<D: Dev> Array<D> {
 
     /// Makes every acknowledged write durable.
     pub fn flush(&mut self) -> Result<(), Error> {
+        self.close_open()?;
         self.sync_log()?;
         if self.unsettled.is_empty() {
             return Ok(());
@@ -953,12 +1164,20 @@ impl<D: Dev> Array<D> {
     fn read_csum_copy(&self, c: &Chunk, sh: &Shape, member: usize, s: u64, copy: usize) -> Option<Csums> {
         let holder = c.members[sh.csum_holder(member, copy)];
         let (off, range) = csum_place(holder, copy, s);
-        let dev = self.readable(holder.drive)?;
-        let key = (holder.drive, off);
+        let blk = self.csum_block(holder.drive, self.readable(holder.drive)?, off)?;
+        let bytes = &blk[range];
+        Some(std::array::from_fn(|b| u32::from_le_bytes(bytes[b * 4..b * 4 + 4].try_into().unwrap())))
+    }
+
+    /// Every copy of a member's checksums for a stripe, own copy first.
+    /// A checksum block: as a waiting write will leave it, else as
+    /// kept in memory, else from the drive and kept from now on.
+    fn csum_block(&self, drive: DriveId, dev: &D, off: u64) -> Option<[u8; B]> {
+        let key = (drive, off);
         let mut blk = [0u8; B];
         let known = self.csum_cache.borrow().get(&key).cloned();
         if self.waiting_blocks.contains_key(&key) {
-            self.rd(holder.drive, dev, off, &mut blk).ok()?;
+            self.rd(drive, dev, off, &mut blk).ok()?;
         } else if let Some(known) = known {
             blk.copy_from_slice(&known);
         } else {
@@ -969,11 +1188,9 @@ impl<D: Dev> Array<D> {
             }
             cache.insert(key, blk.to_vec());
         }
-        let bytes = &blk[range];
-        Some(std::array::from_fn(|b| u32::from_le_bytes(bytes[b * 4..b * 4 + 4].try_into().unwrap())))
+        Some(blk)
     }
 
-    /// Every copy of a member's checksums for a stripe, own copy first.
     fn csum_copies(&self, c: &Chunk, sh: &Shape, member: usize, s: u64) -> Vec<Option<Csums>> {
         (0..sh.csum_copies()).map(|k| self.read_csum_copy(c, sh, member, s, k)).collect()
     }
@@ -997,12 +1214,12 @@ impl<D: Dev> Array<D> {
             let pending = txn.as_ref().and_then(|_| self.csum_pending.borrow().get(&key).cloned());
             if let Some(pending) = pending {
                 blk.copy_from_slice(&pending);
-            } else if self.rd(holder.drive, dev, off, &mut blk).is_err() {
-                // An unreadable checksum block is rewritten with only
-                // this unit's entries; its other units then lean on
-                // their other copies until scrub rewrites them.
-                blk.fill(0);
+            } else if let Some(known) = self.csum_block(holder.drive, dev, off) {
+                blk = known;
             }
+            // Else it is unreadable, and is rewritten with only this
+            // unit's entries; its other units then lean on their other
+            // copies until scrub rewrites them.
             for (b, v) in vals.iter().enumerate() {
                 blk[range.start + b * 4..range.start + b * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
@@ -1055,6 +1272,8 @@ impl<D: Dev> Array<D> {
         let mut fix_unit = vec![false; w];
         let mut fix_csum = vec![false; w];
         let mut stale_csums = 0;
+        // All of the stripe's drives at once, where they can be.
+        self.read_ahead(c.members.iter().map(|m| (m.drive, unit_offset(*m, s))).collect());
 
         for slot in 0..w {
             let member = sh.member(s, slot);
@@ -1153,6 +1372,28 @@ impl<D: Dev> Array<D> {
 
     pub fn read(&mut self, mut off: u64, mut buf: &mut [u8]) -> Result<(), Error> {
         self.check(off, buf.len())?;
+        // The units the request needs, read ahead: neighbours on a
+        // drive in one read, and the drives at once where they can be.
+        let mut units = Vec::new();
+        let (mut at, mut left) = (off, buf.len() as u64);
+        while left > 0 {
+            let (id, coff) = self.map.locate(at).ok_or(Error::OutOfRange)?;
+            let (c, sh) = self.chunk(id);
+            let sb = sh.stripe_bytes();
+            let (s, within) = (coff / sb, coff % sb);
+            let n = left.min(sb - within);
+            if self.is_written(id, s) {
+                for slot in within / STRIPE_UNIT..(within + n).div_ceil(STRIPE_UNIT) {
+                    let m = c.members[sh.member(s, slot as usize)];
+                    units.push((m.drive, unit_offset(m, s)));
+                }
+            }
+            at += n;
+            left -= n;
+        }
+        if units.len() > 1 {
+            self.read_ahead(units);
+        }
         while !buf.is_empty() {
             let (id, coff) = self.map.locate(off).ok_or(Error::OutOfRange)?;
             let (c, sh) = self.chunk(id);
@@ -1165,7 +1406,7 @@ impl<D: Dev> Array<D> {
             } else {
                 let mut whole: Option<Stripe> = None;
                 let mut pos = within;
-                let mut out = out;
+                let mut out = &mut *out;
                 while !out.is_empty() {
                     let (slot, uo) = (pos / SU, pos % SU);
                     let l = out.len().min(SU - uo);
@@ -1181,6 +1422,15 @@ impl<D: Dev> Array<D> {
                     }
                     pos += l;
                     out = more;
+                }
+            }
+            // What has been written to the stripe and is held back.
+            if let Some(part) = self.open.get(&(id, s)) {
+                for (b, blk) in out.chunks_mut(B).enumerate() {
+                    let at = within + b * B;
+                    if part.have[at / B] {
+                        blk.copy_from_slice(&part.data[at..at + B]);
+                    }
                 }
             }
             off += n as u64;
@@ -1204,12 +1454,31 @@ impl<D: Dev> Array<D> {
                     // that it builds on what this group left.
                     self.commit(std::mem::take(&mut group))?;
                 }
+                // A part of a stripe waits for the rest. If this is the
+                // rest, the stripe is written as one.
+                let mut whole: Option<Vec<u8>> = None;
+                if n == sb as usize {
+                    self.open.remove(&(id, s));
+                } else {
+                    let part = self.open.entry((id, s)).or_insert_with(|| Partial::new(sb as usize));
+                    part.put(within, &data[..n]);
+                    if part.missing > 0 {
+                        off += n as u64;
+                        data = &data[n..];
+                        continue;
+                    }
+                    whole = self.open.remove(&(id, s)).map(|p| p.data);
+                }
+                let (piece, within) = match &whole {
+                    Some(all) => (&all[..], 0),
+                    None => (&data[..n], within),
+                };
                 let healthy = c.members.iter().all(|m| self.readable(m.drive).is_some());
-                if n == sb as usize && healthy && !self.in_log.contains(&(id, s)) {
+                if piece.len() == sb as usize && healthy && !self.in_log.contains(&(id, s)) {
                     // The whole stripe, every drive there: straight to
                     // the drives once the intent is logged.
                     let mut st = Stripe::zeroed(sh.width);
-                    for (unit, src) in st.units.iter_mut().zip(data[..n].chunks(SU)) {
+                    for (unit, src) in st.units.iter_mut().zip(piece.chunks(SU)) {
                         unit.copy_from_slice(src);
                     }
                     st.compute_parity(&sh);
@@ -1218,7 +1487,7 @@ impl<D: Dev> Array<D> {
                     whole.push(Whole { c, sh, s, st });
                 } else {
                     let (txn, _, stripes) = &mut group;
-                    self.prepare_logged(&c, &sh, s, within, &data[..n], txn)?;
+                    self.prepare_logged(&c, &sh, s, within, piece, txn)?;
                     stripes.push((id, s));
                 }
                 off += n as u64;
@@ -1230,7 +1499,33 @@ impl<D: Dev> Array<D> {
             self.csum_pending.borrow_mut().clear();
         }
         prepared?;
-        self.commit(group)
+        self.commit(group)?;
+        if self.open.len() > OPEN_STRIPES {
+            self.close_open()?;
+        }
+        Ok(())
+    }
+
+    /// Gives the log every stripe written in part and held back: the
+    /// rest of them is not coming, or something needs the array to be
+    /// all there is.
+    fn close_open(&mut self) -> Result<(), Error> {
+        while let Some(((id, s), part)) = self.open.pop_first() {
+            let (c, sh) = self.chunk(id);
+            // A transaction for each run: a second run of one stripe
+            // builds on what the first left.
+            for (within, data) in part.runs() {
+                let mut group = Group::default();
+                let prepared = self.prepare_logged(&c, &sh, s, within, data, &mut group.0);
+                if prepared.is_err() {
+                    self.csum_pending.borrow_mut().clear();
+                }
+                prepared?;
+                group.2.push((id, s));
+                self.commit(group)?;
+            }
+        }
+        Ok(())
     }
 
     /// Puts a write to part of a stripe, or to a stripe with a drive
@@ -1316,6 +1611,7 @@ impl<D: Dev> Array<D> {
             let n = len.min(units_per_slab() * sb - coff);
             let mut changed = false;
             for s in coff.div_ceil(sb)..(coff + n) / sb {
+                self.open.remove(&(id, s));
                 if !self.is_written(id, s) {
                     continue;
                 }
@@ -1354,6 +1650,7 @@ impl<D: Dev> Array<D> {
     /// it. A power cut before that leaves the old map and an unused
     /// slab; after it, the move is done.
     pub fn move_slab(&mut self, chunk: ChunkId, member: usize, to: DriveId) -> Result<u64, Error> {
+        self.close_open()?;
         self.checkpoint()?;
         self.forget_csums();
         let c = self.pool.chunks.get(chunk as usize).cloned();
@@ -1374,7 +1671,11 @@ impl<D: Dev> Array<D> {
         let mut there = c.clone();
         there.members[member] = new;
         let mut moved = 0;
-        for s in self.written_stripes(chunk) {
+        let stripes = self.written_stripes(chunk);
+        for (i, &s) in stripes.iter().enumerate() {
+            if i % AHEAD_STRIPES == 0 {
+                self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+            }
             let st = self.load(&c, &sh, s)?;
             let mut units = vec![false; sh.width];
             units[sh.slot(s, member)] = true;
@@ -1384,16 +1685,17 @@ impl<D: Dev> Array<D> {
             for k in 0..sh.csum_copies() {
                 csums[sh.slot(s, (member + k) % sh.width)] = true;
             }
-            self.store(&there, &sh, s, &st, &units, &csums, 0..BPU, None);
+            self.store_soon(&there, &sh, s, &st, &units, &csums)?;
             moved += 1;
         }
+        self.sync_log()?;
         let bitmap = self.bitmap_block(chunk);
         self.put(None, to, bitmap_offset(new), &bitmap);
         self.flush_drives();
         // The map may name the new slab only if all of it is there.
-        let refused = self.sick.borrow().contains(&to);
         self.evict()?;
-        if refused {
+        if self.writable(to).is_none() {
+            // It refused a write and has been given up.
             return Err(Error::Io);
         }
 
@@ -1503,12 +1805,17 @@ impl<D: Dev> Array<D> {
     pub fn scrub(&mut self) -> ScrubReport {
         // Scrub checks the checksums that are on the drives.
         self.forget_csums();
+        let _ = self.close_open();
         let _ = self.sync_log();
         let before = self.stats;
         let mut report = ScrubReport::default();
         for id in self.data_chunks() {
             let (c, sh) = self.chunk(id);
-            for s in self.written_stripes(id) {
+            let stripes = self.written_stripes(id);
+            for (i, &s) in stripes.iter().enumerate() {
+                if i % AHEAD_STRIPES == 0 {
+                    self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                }
                 report.stripes += 1;
                 let Ok(mut st) = self.load(&c, &sh, s) else {
                     report.lost.push((id, s));
@@ -1548,6 +1855,7 @@ impl<D: Dev> Array<D> {
     /// rebuilt. Nothing is read from the new drive until it is whole.
     pub fn replace(&mut self, drive: DriveId, dev: D) -> Result<u64, Error> {
         // Nothing logged before now may be replayed onto the new drive.
+        self.close_open()?;
         self.checkpoint()?;
         let d = drive as usize;
         let uuid = drive_uuid(self.pool.id, drive, self.pool.generation + 1);
@@ -1577,21 +1885,27 @@ impl<D: Dev> Array<D> {
     }
 
     fn rebuild(&mut self, drive: DriveId) -> Result<u64, Error> {
+        self.close_open()?;
         self.sync_log()?;
         self.forget_csums();
         let mut rebuilt = 0;
         for id in self.data_chunks() {
             let (c, sh) = self.chunk(id);
             let Some(member) = c.members.iter().position(|m| m.drive == drive) else { continue };
-            for s in self.written_stripes(id) {
+            let stripes = self.written_stripes(id);
+            for (i, &s) in stripes.iter().enumerate() {
+                if i % AHEAD_STRIPES == 0 {
+                    self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                }
                 let st = self.load(&c, &sh, s)?;
                 let mut units = vec![false; sh.width];
                 units[sh.slot(s, member)] = true;
                 // The new slab also holds checksum copies for its
                 // neighbours, so all of the stripe's are written again.
-                self.store(&c, &sh, s, &st, &units, &vec![true; sh.width], 0..BPU, None);
+                self.store_soon(&c, &sh, s, &st, &units, &vec![true; sh.width])?;
                 rebuilt += 1;
             }
+            self.sync_log()?;
             let bitmap = self.bitmap_block(id);
             self.put(None, drive, bitmap_offset(c.members[member]), &bitmap);
         }
@@ -1967,6 +2281,7 @@ mod tests {
         let (mut a, devs, mut model) = mixed(25, 60);
         a.fail_drive(1);
         scribble(&mut a, &mut model, &mut Rng::new(26), 60);
+        a.flush().unwrap();
         drop(a);
         // Drive 1 is back at the next start, with what it had before.
         let mut b = Array::assemble(devs.clone()).unwrap();
@@ -2345,6 +2660,57 @@ mod tests {
         assert_eq!(a.replace(gone, new), Err(Error::Io));
         assert_eq!(a.pool().drives[gone as usize].state, DriveState::Missing);
         model.check(&mut a);
+    }
+
+    #[test]
+    fn a_stream_of_odd_sized_writes_is_written_as_whole_stripes() {
+        let (mut a, devs) = make(2, &[3, 3, 3, 3, 3]);
+        let sb = Shape::of(&a.pool().chunks[dc(&a, 0) as usize]).unwrap().stripe_bytes();
+        let mut model = Model::default();
+        let mut rng = Rng::new(60);
+        // Seven blocks at a time from block 3 on: no request is a
+        // stripe, or starts or ends on one.
+        let mut off = 3 * BLOCK;
+        while off < 6 * sb {
+            let mut data = vec![0u8; 7 * B];
+            rng.fill(&mut data);
+            a.write(off, &data).unwrap();
+            model.write(off, &data);
+            off += 7 * BLOCK;
+        }
+        // Reads see what is held back, and nothing went the long way:
+        // only the stripes at the two ends are still in part.
+        model.check(&mut a);
+        assert!(a.in_log.is_empty(), "a stripe was read back and logged");
+        assert_eq!(a.open.len(), 2);
+        a.flush().unwrap();
+        assert!(a.open.is_empty());
+        let mut b = Array::assemble(devs.clone()).unwrap();
+        model.check(&mut b);
+        let report = b.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+
+        // Parts of many stripes, none ever finished: they go to the log
+        // once there are too many to hold.
+        for i in 0..2 * OPEN_STRIPES as u64 {
+            let mut data = vec![0u8; B];
+            rng.fill(&mut data);
+            a.write(8 * sb + i * sb + BLOCK, &data).unwrap();
+            model.write(8 * sb + i * sb + BLOCK, &data);
+            assert!(a.open.len() <= OPEN_STRIPES + 1);
+        }
+        assert!(!a.in_log.is_empty());
+        // A discard forgets what is held back for the stripes it covers.
+        let held = *a.open.keys().next().unwrap();
+        let start = a.map().start_of(0) + held.1 * sb;
+        a.discard(start, sb).unwrap();
+        assert!(!a.open.contains_key(&held));
+        model.write(start, &vec![0u8; sb as usize]);
+        model.check(&mut a);
+        a.flush().unwrap();
+        let mut c = Array::assemble(devs.clone()).unwrap();
+        model.check(&mut c);
+        assert_eq!(c.scrub().repaired, Stats::default());
     }
 
     #[test]

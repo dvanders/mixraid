@@ -12,16 +12,25 @@ pub struct IoError;
 
 /// A drive. Offsets and lengths are whole blocks. A write is durable
 /// only once a later `flush` has returned.
-pub trait Dev {
+pub trait Dev: Sync {
     fn size(&self) -> u64;
+    /// Whether it pays to use several of these drives at once, each
+    /// from its own thread. Not for the drives in memory, whose tests
+    /// count operations in order.
+    fn parallel(&self) -> bool {
+        false
+    }
     fn read(&self, off: u64, buf: &mut [u8]) -> Result<(), IoError>;
     fn write(&self, off: u64, buf: &[u8]) -> Result<(), IoError>;
     fn flush(&self) -> Result<(), IoError>;
 }
 
-impl<T: Dev + ?Sized> Dev for Arc<T> {
+impl<T: Dev + Send + ?Sized> Dev for Arc<T> {
     fn size(&self) -> u64 {
         (**self).size()
+    }
+    fn parallel(&self) -> bool {
+        (**self).parallel()
     }
     fn read(&self, off: u64, buf: &mut [u8]) -> Result<(), IoError> {
         (**self).read(off, buf)

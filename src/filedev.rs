@@ -162,6 +162,10 @@ impl Dev for FileDev {
         self.size
     }
 
+    fn parallel(&self) -> bool {
+        true
+    }
+
     fn read(&self, off: u64, buf: &mut [u8]) -> Result<(), IoError> {
         if !self.direct || aligned(off, buf) {
             return self.file.read_exact_at(buf, off).map_err(|_| IoError);

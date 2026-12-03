@@ -121,6 +121,11 @@ added back afterwards; it has to be rebuilt with `replace`. Name all the
 files unless a drive really is lost. A pool missing more drives than it
 has parity refuses to open.
 
+A drive that refuses a write or a flush is given up on the spot, as if
+it had been left out: the pool carries on without it, and `status` shows
+it as `Missing`. If that would leave more drives gone than there is
+parity, the drive stays and the write fails instead.
+
 ### 6. Add a drive
 
 Stop the device, then give `add` the new file and the pool's files:
@@ -189,10 +194,9 @@ ublk server is Linux-only.
 
 ## Not there yet
 
-- Drive write errors are not handled.
 - Removing a drive, and widening old chunks after one is added.
 - Scrub, replace and add while the pool is served.
-- More than one thread; drives are read and written one after another.
+- Requests are served one at a time, though each uses the drives at once.
 
 The design, as first drafted, is in `docs/design/index.html`. It
 predates the code and differs from it in details.
