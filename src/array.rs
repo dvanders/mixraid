@@ -218,6 +218,8 @@ pub struct Array<D: Dev> {
     written: Vec<Vec<u64>>,
     /// The pool map in memory is newer than the one on the drives.
     map_stale: bool,
+    /// The generation of the last map written whole to the drives.
+    map_on_drives: u64,
     /// Stripes written whole, in place, since the last checkpoint.
     unsettled: HashSet<(ChunkId, u64)>,
     /// Stripes with logged writes since the last checkpoint. Replay
@@ -264,6 +266,7 @@ impl<D: Dev> Array<D> {
         }
         let log = LogPos { limit: chunks.len() as u64 * SLAB_BLOCKS, chunks, head: 1, seq: 1 };
         let written = vec![vec![0u64; BITMAP_WORDS]; pool.chunks.len()];
+        let pool_generation = pool.generation;
         let map = AddrMap::new(&pool);
         Ok(Array {
             pool,
@@ -271,6 +274,7 @@ impl<D: Dev> Array<D> {
             map,
             written,
             map_stale: false,
+            map_on_drives: pool_generation,
             unsettled: HashSet::new(),
             in_log: HashSet::new(),
             csum_pending: RefCell::new(HashMap::new()),
@@ -401,6 +405,12 @@ impl<D: Dev> Array<D> {
     fn write_map(&mut self) -> Result<(), Error> {
         self.map_stale = true;
         self.pool.generation += 1;
+        // Never over the last map known to be whole on the drives: if
+        // an earlier try failed part-way, that map is in the other
+        // area, which this generation must not be.
+        if map_area(self.pool.generation) == map_area(self.map_on_drives) {
+            self.pool.generation += 1;
+        }
         let bytes = encode_map(&self.pool);
         let at = map_area(self.pool.generation);
         let mut copies = 0;
@@ -415,6 +425,7 @@ impl<D: Dev> Array<D> {
             return Err(Error::Io);
         }
         self.map_stale = false;
+        self.map_on_drives = self.pool.generation;
         Ok(())
     }
 
@@ -539,10 +550,16 @@ impl<D: Dev> Array<D> {
 
     /// Reads from one copy of the log.
     fn log_read(&self, copy: usize, at: u64, buf: &mut [u8]) -> bool {
+        // Each slab's part from copy `copy` if it can be read, else
+        // from another: the copies hold the same bytes, and the caller
+        // checks what it gets.
         self.log_pieces(at, (buf.len() / B) as u64).into_iter().all(|(id, within, range)| {
-            let m = self.pool.chunks[id as usize].members[copy];
-            self.readable(m.drive)
-                .is_some_and(|dev| dev.read(slab_offset(m) + within * BLOCK, &mut buf[range]).is_ok())
+            (0..LOG_COPIES).any(|k| {
+                let m = self.pool.chunks[id as usize].members[(copy + k) % LOG_COPIES];
+                self.readable(m.drive).is_some_and(|dev| {
+                    dev.read(slab_offset(m) + within * BLOCK, &mut buf[range.clone()]).is_ok()
+                })
+            })
         })
     }
 
