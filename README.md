@@ -4,7 +4,7 @@ A checksummed, double-parity array for drives of mixed sizes, served as a
 Linux block device through ublk. You put any filesystem on top.
 
 **Experimental. Do not put data on it that you are not willing to lose.**
-It has not run on real disks yet: today a "drive" is a regular file.
+It has run on files and loop devices only, never yet on real disks.
 
 ## What it does
 
@@ -65,7 +65,10 @@ says how much and on which drives.
       drive 5     4.00 GiB  Ok
     size 26.92 GiB
 
-`create` destroys what the files held. Options: `--parity 1|2`,
+A drive is a block device (`/dev/sdX`, a partition) or a regular file;
+the examples use files. On Linux both are opened with O_DIRECT, and a
+block device is opened exclusively, so it cannot be mounted or served
+twice. `create` destroys what the drives held. Options: `--parity 1|2`,
 `--max-width N` (most drives in one chunk, default 16), `--log SIZE`
 (default 4G; it is kept three times).
 
@@ -186,11 +189,10 @@ ublk server is Linux-only.
 
 ## Not there yet
 
-- Real disks: only regular files are accepted (no O_DIRECT yet).
 - Drive write errors are not handled.
 - Removing a drive, and widening old chunks after one is added.
 - Scrub, replace and add while the pool is served.
-- More than one thread.
+- More than one thread; drives are read and written one after another.
 
 The design, as first drafted, is in `docs/design/index.html`. It
 predates the code and differs from it in details.
