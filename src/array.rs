@@ -164,6 +164,10 @@ enum Seen {
 /// Bytes of logged writes that may wait before the log is synced
 /// unasked.
 const WAITING_LIMIT: usize = 16 << 20;
+/// Checksum blocks kept in memory: 64 MiB, the checksums of 64 GiB.
+const CSUM_CACHE_BLOCKS: usize = 16 << 10;
+/// The longest single write when waiting blocks go to their drives.
+const APPLY_RUN: usize = 4 << 20;
 
 /// A transaction, the whole-stripe writes its intents announce, and the
 /// stripes its logged writes touch.
@@ -236,6 +240,9 @@ pub struct Array<D: Dev> {
     /// Logged transactions not yet written in place, oldest first, and
     /// the newest image of each of their blocks by drive and offset.
     waiting: Vec<Txn>,
+    /// Checksum blocks as they are on the drives, by drive and offset,
+    /// so that a read need not fetch three of them for every unit.
+    csum_cache: RefCell<HashMap<(DriveId, u64), Vec<u8>>>,
     waiting_blocks: HashMap<(DriveId, u64), Vec<u8>>,
     waiting_bytes: usize,
     log: LogPos,
@@ -282,6 +289,7 @@ impl<D: Dev> Array<D> {
             in_log: HashSet::new(),
             csum_pending: RefCell::new(HashMap::new()),
             waiting: Vec::new(),
+            csum_cache: RefCell::new(HashMap::new()),
             waiting_blocks: HashMap::new(),
             waiting_bytes: 0,
             log,
@@ -468,6 +476,7 @@ impl<D: Dev> Array<D> {
     /// gone. If that cannot be recorded now, no write is accepted until
     /// it has been.
     pub fn fail_drive(&mut self, drive: DriveId) -> Option<D> {
+        self.forget_csums();
         let dev = self.devs[drive as usize].take();
         self.pool.drives[drive as usize].state = DriveState::Missing;
         self.map_stale = true;
@@ -580,6 +589,7 @@ impl<D: Dev> Array<D> {
         for e in &txn.extents {
             if let Some(dev) = self.writable(e.drive) {
                 let _ = dev.write(e.off, &e.data);
+                self.remember(e.drive, e.off, &e.data);
             }
         }
     }
@@ -667,12 +677,60 @@ impl<D: Dev> Array<D> {
             return Ok(());
         }
         self.log_flush()?;
-        for txn in std::mem::take(&mut self.waiting) {
-            self.apply(&txn);
-        }
-        self.waiting_blocks.clear();
+        // Every waiting block goes to its drive once, as its newest
+        // image, in the order of the drive and in runs as long as they
+        // come: a batch of stripes is a few long writes per drive, not
+        // one per unit and checksum block. A power cut part-way leaves
+        // some blocks old and some new; the log's records and intents
+        // put that right, as they would for writes done in turn.
+        self.waiting.clear();
         self.waiting_bytes = 0;
+        let mut blocks: Vec<((DriveId, u64), Vec<u8>)> = self.waiting_blocks.drain().collect();
+        blocks.sort_unstable_by_key(|b| b.0);
+        let mut run: Vec<u8> = Vec::new();
+        let mut at = (0, 0);
+        for ((drive, off), data) in blocks {
+            if run.is_empty() || drive != at.0 || off != at.1 + run.len() as u64 || run.len() >= APPLY_RUN {
+                self.place(at.0, at.1, &run);
+                run.clear();
+                at = (drive, off);
+            }
+            run.extend_from_slice(&data);
+        }
+        self.place(at.0, at.1, &run);
         Ok(())
+    }
+
+    /// Writes in place, if the drive is there. Errors are not handled
+    /// yet.
+    fn place(&self, drive: DriveId, off: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(dev) = self.writable(drive) {
+            let _ = dev.write(off, data);
+            self.remember(drive, off, data);
+        }
+    }
+
+    /// Keeps the checksum blocks held in memory in step with a write
+    /// to their drive.
+    fn remember(&self, drive: DriveId, off: u64, data: &[u8]) {
+        let mut cache = self.csum_cache.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        for (i, blk) in data.chunks(B).enumerate() {
+            if let Some(known) = cache.get_mut(&(drive, off + (i * B) as u64)) {
+                known.copy_from_slice(blk);
+            }
+        }
+    }
+
+    /// Forgets the checksum blocks held in memory: before anything that
+    /// must see the drives as they are, or that writes around `place`.
+    fn forget_csums(&self) {
+        self.csum_cache.borrow_mut().clear();
     }
 
     /// A drive read that sees the writes still waiting for the log.
@@ -825,6 +883,7 @@ impl<D: Dev> Array<D> {
             None => {
                 debug_assert!(self.waiting.is_empty(), "written in place ahead of the log");
                 let _ = dev.write(off, data);
+                self.remember(drive, off, data);
             }
         }
     }
@@ -834,8 +893,22 @@ impl<D: Dev> Array<D> {
     fn read_csum_copy(&self, c: &Chunk, sh: &Shape, member: usize, s: u64, copy: usize) -> Option<Csums> {
         let holder = c.members[sh.csum_holder(member, copy)];
         let (off, range) = csum_place(holder, copy, s);
+        let dev = self.readable(holder.drive)?;
+        let key = (holder.drive, off);
         let mut blk = [0u8; B];
-        self.rd(holder.drive, self.readable(holder.drive)?, off, &mut blk).ok()?;
+        let known = self.csum_cache.borrow().get(&key).cloned();
+        if self.waiting_blocks.contains_key(&key) {
+            self.rd(holder.drive, dev, off, &mut blk).ok()?;
+        } else if let Some(known) = known {
+            blk.copy_from_slice(&known);
+        } else {
+            dev.read(off, &mut blk).ok()?;
+            let mut cache = self.csum_cache.borrow_mut();
+            if cache.len() >= CSUM_CACHE_BLOCKS {
+                cache.clear();
+            }
+            cache.insert(key, blk.to_vec());
+        }
         let bytes = &blk[range];
         Some(std::array::from_fn(|b| u32::from_le_bytes(bytes[b * 4..b * 4 + 4].try_into().unwrap())))
     }
@@ -1222,6 +1295,7 @@ impl<D: Dev> Array<D> {
     /// slab; after it, the move is done.
     pub fn move_slab(&mut self, chunk: ChunkId, member: usize, to: DriveId) -> Result<u64, Error> {
         self.checkpoint()?;
+        self.forget_csums();
         let c = self.pool.chunks.get(chunk as usize).cloned();
         let Some((c, sh)) = c.and_then(|c| Shape::of(&c).map(|sh| (c, sh))) else {
             return Err(Error::CannotMove);
@@ -1234,6 +1308,7 @@ impl<D: Dev> Array<D> {
         // a bitmap.
         let head = vec![0u8; (SLAB_HEADER + CSUM_REGION) as usize];
         dev.write(slab_offset(new), &head).map_err(|_| Error::Io)?;
+        self.forget_csums();
 
         let mut there = c.clone();
         there.members[member] = new;
@@ -1360,6 +1435,8 @@ impl<D: Dev> Array<D> {
 
     /// Verifies every written stripe, repairing what it can.
     pub fn scrub(&mut self) -> ScrubReport {
+        // Scrub checks the checksums that are on the drives.
+        self.forget_csums();
         let _ = self.sync_log();
         let before = self.stats;
         let mut report = ScrubReport::default();
@@ -1406,6 +1483,7 @@ impl<D: Dev> Array<D> {
         let sb = Superblock { pool: self.pool.id, uuid, index: drive }.encode();
         dev.write(0, &sb).map_err(|_| Error::Io)?;
         dev.write(tail_super(dev.size()), &sb).map_err(|_| Error::Io)?;
+        self.forget_csums();
         self.devs[d] = Some(dev);
         self.pool.drives[d].uuid = uuid;
         self.pool.drives[d].state = DriveState::Rebuilding;
@@ -1429,6 +1507,7 @@ impl<D: Dev> Array<D> {
 
     fn rebuild(&mut self, drive: DriveId) -> Result<u64, Error> {
         self.sync_log()?;
+        self.forget_csums();
         let mut rebuilt = 0;
         for id in self.data_chunks() {
             let (c, sh) = self.chunk(id);
@@ -1722,7 +1801,12 @@ mod tests {
         assert!(report.lost.is_empty());
         assert_eq!(report.repaired.data_repaired, 0);
         assert!(report.repaired.csum_repaired > 0);
+        // Reads now go by the mended copies, also those kept in memory.
+        let before = a.stats;
+        let mut blk = vec![0u8; B];
+        a.read(a.map().start_of(0) + s * sh.stripe_bytes(), &mut blk).unwrap();
         model.check(&mut a);
+        assert_eq!(a.stats, before, "a read after the scrub found more to mend");
         assert_eq!(a.scrub().repaired, Stats::default());
     }
 
