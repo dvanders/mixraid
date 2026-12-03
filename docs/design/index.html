@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mixraid design</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* layout: one reading column (~68ch), figures and tables may run wider inside their own scrollers */
+:root{
+  --bg:#f3f5f7; --panel:#ffffff; --ink:#17212b; --muted:#566573; --rule:#d3dae1;
+  --accent:#0b6e8a; --parity:#b5620c;
+  --display:"IBM Plex Sans Condensed","Arial Narrow",sans-serif;
+  --body:"IBM Plex Sans",system-ui,sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#0f151b; --panel:#17202a; --ink:#dfe7ee; --muted:#93a3b1; --rule:#2c3946;
+    --accent:#56bcd8; --parity:#e3a45a; color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0f151b; --panel:#17202a; --ink:#dfe7ee; --muted:#93a3b1; --rule:#2c3946;
+  --accent:#56bcd8; --parity:#e3a45a; color-scheme:dark;
+}
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.6 var(--body)}
+main{max-width:46rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;display:flex;flex-direction:column;gap:1.1rem}
+h1,h2,h3{font-family:var(--display);font-weight:600;line-height:1.2;text-wrap:balance;margin:0}
+h1{font-size:2.3rem;letter-spacing:-.01em}
+h2{font-size:1.5rem;margin-top:1.6rem;padding-top:1.1rem;border-top:1px solid var(--rule)}
+h3{font-size:1.1rem;margin-top:.5rem}
+p,ul,ol{margin:0}
+ul,ol{padding-left:1.3rem;display:flex;flex-direction:column;gap:.35rem}
+code{font:400 .88em var(--mono);background:var(--panel);border:1px solid var(--rule);border-radius:3px;padding:.05em .3em}
+.lede{font-size:1.1rem;color:var(--muted)}
+.meta{font:400 .8rem var(--mono);color:var(--muted)}
+.summary{background:var(--panel);border:1px solid var(--rule);border-left:4px solid var(--accent);border-radius:4px;padding:1rem 1.15rem;display:flex;flex-direction:column;gap:.5rem}
+.note{border-left:4px solid var(--parity);background:var(--panel);border-radius:4px;padding:.8rem 1.1rem}
+figure{margin:.4rem 0;background:var(--panel);border:1px solid var(--rule);border-radius:4px;padding:1rem}
+.scroll{overflow-x:auto}
+svg{display:block;width:100%;min-width:560px;height:auto;color:var(--ink);font-family:var(--mono)}
+figcaption{font-size:.9rem;color:var(--muted);margin-top:.7rem}
+.wide{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:.93rem;font-variant-numeric:tabular-nums}
+th,td{text-align:left;vertical-align:top;padding:.5rem .7rem;border-bottom:1px solid var(--rule)}
+th{font-weight:600;color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.04em}
+td:first-child{font-weight:500;white-space:nowrap}
+.sa{fill:var(--accent)} .sp{fill:var(--parity)}
+.box{fill:var(--panel);stroke:currentColor;stroke-width:1.2}
+.soft{fill:none;stroke:currentColor;stroke-width:1;stroke-dasharray:4 3}
+.t{fill:currentColor;font-size:12px} .tm{fill:var(--muted);font-size:11px}
+.ln{stroke:currentColor;stroke-width:1.2;fill:none}
+</style>
+</head>
+<body>
+<main>
+<p class="meta">Design draft 2 · 2026-12-03 · working name: mixraid</p>
+<h1>A checksummed double-parity array for mixed-size drives, served through ublk</h1>
+<p class="lede">A user-space daemon that turns a set of unequal drives into one block device that survives two drive failures, has no write hole, and repairs silent corruption. Any filesystem goes on top. It needs nothing but the drives.</p>
+
+<div class="summary">
+  <p><strong>The design in four decisions</strong></p>
+  <ul>
+    <li><strong>Drives are cut into 1 GiB slabs.</strong> A parity group (a chunk) is one slab from each of several different drives, so drives of any size mix freely. With two parities, usable space is the total minus the two largest drives.</li>
+    <li><strong>Data stays in place; a write-ahead log makes each stripe update atomic.</strong> The log lives on the drives themselves, in three copies. This closes the write hole without a mapping table per block, garbage collection or an SSD.</li>
+    <li><strong>Every 4 KiB block has a checksum, parity included.</strong> A bad block is identified, rebuilt from the others and rewritten; scrub can say whether data or parity was wrong.</li>
+    <li><strong>Add, remove, replace and rebalance are all one primitive:</strong> move a slab to another drive.</li>
+  </ul>
+</div>
+
+<h2>Goals</h2>
+<ul>
+  <li>Mixed-size drives as a first-class case, with all mathematically usable capacity available and no manual partitioning.</li>
+  <li>No acknowledged write is lost or damaged by a power cut, a daemon crash, two drive failures, or a power cut while drives are missing.</li>
+  <li>Silent corruption on one drive is detected on read and repaired.</li>
+  <li>Drives can be added, removed and replaced while the device is in use.</li>
+  <li>The on-disk format is simple enough that an independent rescue tool is a few hundred lines.</li>
+</ul>
+<p><strong>Not goals for the first version:</strong> triple parity, snapshots, compression, speed on all-flash arrays, more than one host.</p>
+
+<h2>Where it sits</h2>
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 720 380" role="img" aria-label="The filesystem writes to a ublk block device; the kernel passes each request to the mixraid daemon, which writes a log record to log regions on three of the drives and then writes data and parity in place.">
+  <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <rect class="box" x="190" y="10" width="340" height="38" rx="3"/>
+  <text class="t" x="360" y="34" text-anchor="middle">filesystem: ext4, xfs or btrfs (single)</text>
+  <line class="ln" x1="360" y1="48" x2="360" y2="78" marker-end="url(#ar)"/>
+  <text class="tm" x="370" y="67">block reads and writes</text>
+  <rect class="box" x="190" y="80" width="340" height="38" rx="3"/>
+  <text class="t" x="360" y="104" text-anchor="middle">/dev/ublkb0 (kernel ublk driver)</text>
+  <line class="ln" x1="360" y1="118" x2="360" y2="148" marker-end="url(#ar)"/>
+  <text class="tm" x="370" y="137">io_uring, one queue per CPU</text>
+  <rect class="soft" x="40" y="150" width="640" height="96" rx="4"/>
+  <text class="tm" x="52" y="168">mixraid daemon (user space, Rust)</text>
+  <rect class="box" x="56" y="180" width="140" height="50" rx="3"/>
+  <text class="t" x="126" y="201" text-anchor="middle">chunk map</text>
+  <text class="tm" x="126" y="218" text-anchor="middle">address → slabs</text>
+  <rect class="box" x="212" y="180" width="140" height="50" rx="3"/>
+  <text class="t" x="282" y="201" text-anchor="middle">stripe engine</text>
+  <text class="tm" x="282" y="218" text-anchor="middle">parity, rebuild</text>
+  <rect class="box" x="368" y="180" width="140" height="50" rx="3"/>
+  <text class="t" x="438" y="201" text-anchor="middle">checksums</text>
+  <text class="tm" x="438" y="218" text-anchor="middle">verify, repair</text>
+  <rect class="box" x="524" y="180" width="140" height="50" rx="3"/>
+  <text class="t" x="594" y="201" text-anchor="middle">write-ahead log</text>
+  <text class="tm" x="594" y="218" text-anchor="middle">atomic stripes</text>
+  <line class="ln" x1="282" y1="246" x2="282" y2="286" marker-end="url(#ar)"/>
+  <text class="tm" x="292" y="270">2. data + parity, in place</text>
+  <path class="ln" d="M594 246V345H472" marker-end="url(#ar)"/>
+  <text class="tm" x="604" y="270">1. log, 3 copies</text>
+  <rect class="sa" x="56" y="290" width="60" height="70" rx="2"/><rect class="sa" x="126" y="290" width="60" height="70" rx="2"/>
+  <rect class="sa" x="196" y="290" width="60" height="70" rx="2"/><rect class="sa" x="266" y="306" width="60" height="54" rx="2"/>
+  <rect class="sa" x="336" y="306" width="60" height="54" rx="2"/><rect class="sa" x="406" y="330" width="60" height="30" rx="2"/>
+  <rect class="sp" x="56" y="290" width="60" height="9"/><rect class="sp" x="196" y="290" width="60" height="9"/><rect class="sp" x="336" y="306" width="60" height="9"/>
+  <text class="tm" x="261" y="376" text-anchor="middle">drives of any size; orange = log slabs</text>
+</svg>
+</div>
+<figcaption>The daemon is the only new component. The kernel side is the stock ublk driver, so there is no kernel module of ours, and the device survives a daemon restart.</figcaption>
+</figure>
+
+<h2>Mixed-size drives</h2>
+<p>Each drive is divided into 1 GiB slabs. A chunk takes one slab from each of <em>w</em> different drives: <em>w</em> − 2 hold data and two hold parity (P and Q, the same Reed-Solomon code as Linux raid6), rotating per stripe. The narrowest chunk is three wide, which is a triple mirror. The allocator builds each new chunk from every drive that still has a free slab, so chunks start wide and get narrower as the small drives fill. Each chunk records its own members and width.</p>
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 860 310" role="img" aria-label="Six drives of 12, 12, 12, 8, 8 and 4 terabytes. The bottom 4 terabytes of all six form width-6 chunks, the next 4 terabytes of five drives form width-5 chunks, and the top 4 terabytes of the three largest form width-3 chunks, giving 32 terabytes of data from 56 raw.">
+  <g>
+    <rect class="sa" opacity=".95" x="40"  y="190" width="76" height="72"/><rect class="sa" opacity=".95" x="136" y="190" width="76" height="72"/>
+    <rect class="sa" opacity=".95" x="232" y="190" width="76" height="72"/><rect class="sa" opacity=".95" x="328" y="190" width="76" height="72"/>
+    <rect class="sa" opacity=".95" x="424" y="190" width="76" height="72"/><rect class="sa" opacity=".95" x="520" y="190" width="76" height="72"/>
+    <rect class="sa" opacity=".6" x="40"  y="116" width="76" height="72"/><rect class="sa" opacity=".6" x="136" y="116" width="76" height="72"/>
+    <rect class="sa" opacity=".6" x="232" y="116" width="76" height="72"/><rect class="sa" opacity=".6" x="328" y="116" width="76" height="72"/>
+    <rect class="sa" opacity=".6" x="424" y="116" width="76" height="72"/>
+    <rect class="sa" opacity=".3" x="40"  y="42" width="76" height="72"/><rect class="sa" opacity=".3" x="136" y="42" width="76" height="72"/>
+    <rect class="sa" opacity=".3" x="232" y="42" width="76" height="72"/>
+  </g>
+  <line class="ln" x1="30" y1="263" x2="606" y2="263"/>
+  <text class="t" x="78" y="282" text-anchor="middle">12 TB</text><text class="t" x="174" y="282" text-anchor="middle">12 TB</text>
+  <text class="t" x="270" y="282" text-anchor="middle">12 TB</text><text class="t" x="366" y="282" text-anchor="middle">8 TB</text>
+  <text class="t" x="462" y="282" text-anchor="middle">8 TB</text><text class="t" x="558" y="282" text-anchor="middle">4 TB</text>
+  <text class="t" x="626" y="74">width 3 chunks</text><text class="tm" x="626" y="92">12 TB raw → 4 TB data</text>
+  <text class="t" x="626" y="148">width 5 chunks</text><text class="tm" x="626" y="166">20 TB raw → 12 TB data</text>
+  <text class="t" x="626" y="222">width 6 chunks</text><text class="tm" x="626" y="240">24 TB raw → 16 TB data</text>
+  <text class="t" x="626" y="282">total: 56 raw → 32 data</text>
+</svg>
+</div>
+<figcaption>Six unequal drives. Every byte of every drive is used; the cost of surviving two failures is exactly the two largest drives (24 TB). btrfs raid1 on the same drives gives 28 TB and survives one.</figcaption>
+</figure>
+<ul>
+  <li><strong>Capacity rule:</strong> usable = total − the two largest drives, as long as the drives are not too lopsided (the top band needs three drives). A <code>mixraid plan</code> command prints the exact figure for any drive list before anything is written.</li>
+  <li><strong>My home server's six 12.7 TiB drives:</strong> about 50.8 TiB usable, against 38.2 TiB as raid1 today.</li>
+  <li><strong>Parity count is a per-pool setting.</strong> Single parity (total − largest drive) stays available for pools where the numbers below are acceptable.</li>
+  <li><strong>Maximum width is configurable.</strong> Wider chunks cost less parity but involve more drives in each write and rebuild.</li>
+</ul>
+
+<h2>On-disk layout</h2>
+<div class="wide">
+<table>
+<thead><tr><th>Item</th><th>Where</th><th>Size and rules</th></tr></thead>
+<tbody>
+<tr><td>Superblock</td><td>start and end of every drive</td><td>4 KiB: pool id, drive id, generation, checksum.</td></tr>
+<tr><td>Pool map</td><td>two alternating areas on every drive</td><td>Drive list, slab → chunk table, per-stripe written/unwritten bits. A few MiB for a 64 TiB pool. Written whole to the older area; the highest generation present on a majority of drives wins.</td></tr>
+<tr><td>Slab</td><td>the rest of each drive</td><td>1 GiB, split into 64 KiB stripe units.</td></tr>
+<tr><td>Checksums</td><td>a region at the head of each slab</td><td>CRC32C per 4 KiB block. Each slab also carries copies of the next two members' checksums, so a rebuilt block can always be verified after two drives are gone. 0.3% of space in all.</td></tr>
+<tr><td>Write-ahead log</td><td>log slabs on the drives</td><td>Ordinary slabs set aside by the allocator, a few GiB, circular. Every record is written to three different drives, so the log survives the same two failures as the data. When a log drive dies its slabs are re-mirrored elsewhere.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The device's address space is the chunks' data areas laid end to end, so finding a block is a table lookup and arithmetic. There is no per-block mapping and nothing to garbage-collect, and large files stay sequential on disk.</p>
+
+<h2>Write path</h2>
+<ol>
+  <li><strong>Whole-stripe write</strong> (media ingest, any large sequential write): log a small intent record with the stripe id and the old and new checksums, then write data and parity straight to the drives. No data is written twice. For a sequential stream one intent record covers a run of stripes ahead, so the log is synced about once per run, not per stripe.</li>
+  <li><strong>Partial-stripe write:</strong> read what is needed, compute both parities, log the new data, parities and checksums on three drives, flush them, then write in place.</li>
+  <li><strong>Acknowledge</strong> once the log record is durable on all three drives. The in-place writes follow, and the log tail advances after the drives have flushed. Since the log is as redundant as the array, acknowledging from it gives up nothing.</li>
+</ol>
+<h3>What the on-drive log costs</h3>
+<ul>
+  <li><strong>Large sequential writes:</strong> next to nothing, since only intent records are logged.</li>
+  <li><strong>Small random synchronous writes:</strong> roughly twice the disk work, a log append on three drives and then the in-place update on three (data, P, Q), with a head seek between. Concurrent writers share one log append, which recovers much of it under load.</li>
+  <li><strong>An SSD is an optional accelerator, not a requirement.</strong> A pool can put one of its log copies, or all three on three SSDs, on flash to make small synchronous writes fast. A single SSD holding the only log copy is not offered: it would be the one device whose loss could cost acknowledged writes.</li>
+</ul>
+
+<h3>Why this closes the write hole</h3>
+<ul>
+  <li><strong>Crash in a partial-stripe write:</strong> replay rewrites the logged blocks. Parity and data agree again.</li>
+  <li><strong>Crash in a whole-stripe write:</strong> every block matches its old or its new checksum, both in the intent record. Replay recomputes parity and settles the checksums. Nothing outside the unacknowledged write is touched.</li>
+  <li><strong>Degraded:</strong> with one or two drives missing, every write is logged with its data, since parity can no longer be recomputed from what is on disk.</li>
+</ul>
+
+<h2>Read path and repair</h2>
+<ul>
+  <li>Every read is verified against its checksum. On a mismatch or an I/O error the block is rebuilt from the other members, each itself verified, then returned and rewritten.</li>
+  <li><strong>Scrub</strong> reads every written stripe, verifies data and parity checksums and the parity equation, repairs, and reports data errors and parity errors separately per drive.</li>
+  <li>Unwritten and discarded stripes are skipped by scrub and rebuild, so a half-empty pool rebuilds in half the time.</li>
+</ul>
+
+<h2>Changing the set of drives</h2>
+<p>A slab can be copied to a free slab on another drive and the pool map updated, with no change to the device's addresses. Everything below is built from that.</p>
+<div class="wide">
+<table>
+<thead><tr><th>Operation</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>Add a drive</td><td>Its slabs join the free pool. A background rebalance moves slabs onto it so free space is spread over all drives, new full-width chunks are created, and the block device grows online. Then the filesystem is grown.</td></tr>
+<tr><td>Replace a drive</td><td>Each of its slabs is copied (or rebuilt from parity if the drive is dead) onto the new one.</td></tr>
+<tr><td>Drive dies, no spare</td><td>If the survivors have enough free slabs, the lost slabs are rebuilt onto them and redundancy returns with no new hardware, as Ceph does.</td></tr>
+<tr><td>Remove a drive</td><td>Its slabs move to free slabs elsewhere. If the pool is too full, the filesystem must be shrunk first.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Chunks created before a drive was added keep their old width. Re-striping them wider to recover the small parity difference is left for later.</p>
+
+<h2>Failure behaviour</h2>
+<div class="wide">
+<table>
+<thead><tr><th>Event</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Power cut</td><td>Log replay at start. No acknowledged write lost.</td></tr>
+<tr><td>Daemon crash</td><td>The device stays; I/O pauses until the daemon restarts and replays the log.</td></tr>
+<tr><td>One or two drives lost</td><td>Reads rebuild from parity; writes continue, fully logged. The log itself still has at least one copy.</td></tr>
+<tr><td>Drives lost, then power cut</td><td>Log replay restores every in-flight stripe. This is the case plain raid5 and raid6 get wrong.</td></tr>
+<tr><td>Unreadable sector during a rebuild</td><td>Rebuilt from the second parity. With single parity this is the common way to lose data.</td></tr>
+<tr><td>Silent corruption</td><td>Detected by checksum, repaired on read or by scrub, on up to two members of a stripe.</td></tr>
+<tr><td>Three drives lost</td><td>Data in chunks that used all three is gone; chunks that used fewer survive.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Why double parity from the start</h2>
+<p>A simple mean-time-to-data-loss estimate for my home server: six 14 TB (12.7 TiB) drives, 1.5% annual failure rate each (mean life 66.7 years), three days to rebuild, and the drives' specified rate of one unreadable sector per 10<sup>15</sup> bits read.</p>
+<div class="wide">
+<table>
+<thead><tr><th>What causes the loss</th><th>Single parity</th><th>Double parity</th></tr></thead>
+<tbody>
+<tr><td>Too many whole-drive failures</td><td>18,000 years (a second failure within the rebuild)</td><td>37 million years (a third within the rebuild)</td></tr>
+<tr><td>Unreadable sector while rebuilding</td><td>43% chance per rebuild (70 TB read), a rebuild every 11 years: <strong>about 26 years</strong></td><td>needs two failed drives first, then 36%: <strong>about 50,000 years</strong></td></tr>
+<tr><td>Chance of losing some data in 10 years</td><td>about 32%</td><td>about 0.02%</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+  <li><strong>Single parity is limited by read errors, not by second drive failures.</strong> After one drive dies, every remaining sector must read back perfectly, and at this size the specification says that fails nearly half the time. Checksums confine the damage to the affected stripe, but it is still lost data.</li>
+  <li><strong>Double parity is about 2,000 times better</strong> for 12.7 TiB less space (50.8 TiB against 63.5 TiB).</li>
+  <li><strong>The same sum for my home server's current raid1:</strong> a rebuild reads one surviving copy of 14 TB with nothing behind it, an 11% chance of an unreadable sector per rebuild, or roughly 100 years. Double parity would be both larger and safer than what is there now.</li>
+  <li><strong>How far to trust this:</strong> real drives usually beat the specified error rate, perhaps tenfold, and regular scrubs find bad sectors early; both help single parity. Against that, the model assumes independent failures, and drives of one batch in one case on one power supply are not independent. The ranking holds either way.</li>
+</ul>
+<p class="meta">Formulas: MTTF² / (N(N−1)·MTTR) for single parity, MTTF³ / (N(N−1)(N−2)·MTTR²) for double; P(read error) = 1 − exp(−bits read / 10¹⁵).</p>
+
+<h2>Why not something that exists</h2>
+<div class="wide">
+<table>
+<thead><tr><th>Option</th><th>Mixed sizes</th><th>Write hole</th><th>Self-repair</th></tr></thead>
+<tbody>
+<tr><td>btrfs raid6</td><td>yes, native</td><td>open</td><td>yes</td></tr>
+<tr><td>md raid6 + journal</td><td>only by hand: partition into tiers, one array per tier, LVM on top</td><td>closed</td><td>no, unless dm-integrity is added under each drive</td></tr>
+<tr><td>ZFS raidz2</td><td>no: every drive counts as the smallest</td><td>closed</td><td>yes</td></tr>
+<tr><td>SnapRAID</td><td>yes</td><td>not applicable: parity is updated on a schedule, not live</td><td>yes, for files unchanged since the last sync</td></tr>
+<tr><td>mixraid</td><td>yes, native</td><td>closed</td><td>yes</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Hard parts and open questions</h2>
+<ul>
+  <li><strong>Log correctness.</strong> Overlapping writes to one stripe, reads of data that is logged but not yet in place, and replay ordering are where data-eating bugs will be.</li>
+  <li><strong>Memory.</strong> A filesystem above a user-space block device can deadlock when the kernel needs the daemon to free memory. The daemon locks its memory, preallocates all buffers and marks itself an I/O flusher.</li>
+  <li><strong>Drives that lie about flush.</strong> The guarantees assume a flush is a flush.</li>
+  <li><strong>Small-write speed on drives alone.</strong> The estimate of twice the disk work needs measuring; where log slabs sit on each drive and how long a group commit waits are the tuning knobs.</li>
+  <li><strong>Getting data onto it.</strong> My home server is 91% full; this design does not remove the need for somewhere to stage 35 TiB during a move.</li>
+</ul>
+<div class="note"><strong>Trust takes time.</strong> New storage code should not hold the only copy of anything until it has months of fault-injection behind it. For my home server's space today, btrfs remains the shorter road, and by the numbers above that should be raid6 for data, not raid5.</div>
+
+<h2>How it gets built and tested</h2>
+<ol>
+  <li><strong>Core and simulator.</strong> Allocator, stripe engine, log and recovery as plain logic over a drive trait. A test harness cuts power after every single write and removes every drive and every pair of drives in turn, exhaustively for small pools, and checks every acknowledged block.</li>
+  <li><strong>ublk daemon on loop devices.</strong> The open-source <code>libublk</code> crate for the frontend; fstests for ext4, xfs and btrfs on top; dm-log-writes for power cuts; dm-flakey and dm-dust for failing and corrupting drives.</li>
+  <li><strong>Scrub, replace, rebalance, online grow.</strong></li>
+  <li><strong>Soak</strong> on a rented server with real disks, weeks of mixed load and injected faults.</li>
+  <li><strong>Spare physical drives</strong> at home with copies of data that exists elsewhere.</li>
+</ol>
+<p class="meta">Written from public ideas only (btrfs chunk allocation, md's raid5 journal, ZFS checksums, Ceph backfill). Nothing here is taken from any proprietary code.</p>
+</main>
+</body>
+</html>
