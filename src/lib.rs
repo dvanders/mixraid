@@ -15,4 +15,6 @@ pub mod meta;
 pub mod parity;
 pub mod size;
 #[cfg(test)]
+mod crashtest;
+#[cfg(test)]
 mod testutil;

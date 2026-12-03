@@ -1,0 +1,340 @@
+//! Power cuts at every point of a workload.
+//!
+//! One run: a fixed sequence of small writes, whole-stripe writes and
+//! flushes on drives with write caches, with the power cut at the `n`th
+//! drive operation. Each drive then keeps a random part of what it had
+//! not flushed, the array is put back together, and it must show
+//!
+//! - for every block, the contents it had at the last flush that
+//!   returned, or one of those written to it since: what any disk with a
+//!   write cache promises;
+//! - a clean scrub: no checksum error, no parity that disagrees with its
+//!   data, which is the write hole;
+//! - no repair made by a read either: a repair is redundancy spent.
+//!
+//! The run is repeated for every `n` until the workload finishes with
+//! the power still on, with all drives present and with one and two
+//! drives already gone.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::alloc::{DriveId, DriveState, Policy, Pool};
+use crate::array::{Array, Stats};
+use crate::dev::{Dev, Fuse, MemDev};
+use crate::geom::Shape;
+use crate::layout::{BLOCK, RESERVED_HEAD, RESERVED_TAIL, SLAB};
+use crate::testutil::Rng;
+
+const B: usize = BLOCK as usize;
+/// Slabs per drive. The log takes one from each of the first three,
+/// leaving chunks of width 5 and 4.
+const DRIVES: [u64; 5] = [4, 4, 4, 3, 2];
+/// Small enough that the log fills and restarts every few writes.
+const LOG_BYTES: u64 = 1 << 20;
+const OPS: usize = 22;
+
+type Devs = Vec<Arc<MemDev>>;
+
+fn pool() -> Pool {
+    let sizes: Vec<u64> = DRIVES.iter().map(|n| n * SLAB + RESERVED_HEAD + RESERVED_TAIL).collect();
+    let mut pool = Pool::new(Policy::default(), &sizes).unwrap().with_id(0xC0FFEE);
+    pool.alloc_log(1).unwrap();
+    pool.fill();
+    pool
+}
+
+fn present(devs: &Devs, gone: &[DriveId]) -> Devs {
+    devs.iter()
+        .enumerate()
+        .filter(|(i, _)| !gone.contains(&(*i as DriveId)))
+        .map(|(_, d)| d.clone())
+        .collect()
+}
+
+#[derive(Clone)]
+struct Run {
+    devs: Devs,
+    /// Block number -> what it may hold: its contents at the last flush
+    /// (zeros if never written), then everything written to it since.
+    allowed: BTreeMap<u64, Vec<Vec<u8>>>,
+    log_resets: u64,
+    /// Whole-stripe and other writes the workload made.
+    whole: usize,
+    partial: usize,
+    /// Whether the power went before the workload ended.
+    lost_power: bool,
+}
+
+impl Run {
+    fn wrote(&mut self, off: u64, data: &[u8]) {
+        for (i, blk) in data.chunks(B).enumerate() {
+            self.allowed
+                .entry(off / BLOCK + i as u64)
+                .or_insert_with(|| vec![vec![0u8; B]])
+                .push(blk.to_vec());
+        }
+    }
+
+    fn flushed(&mut self) {
+        for versions in self.allowed.values_mut() {
+            versions.drain(..versions.len() - 1);
+        }
+    }
+}
+
+/// Runs the workload with the power cut at drive operation `cut`.
+fn run(seed: u64, cut: Option<i64>, gone: &[DriveId]) -> Run {
+    let pool = pool();
+    let fuse = Fuse::new();
+    let devs: Devs =
+        pool.drives.iter().map(|d| Arc::new(MemDev::volatile(d.bytes, fuse.clone()))).collect();
+    let mut a = Array::create(pool.clone(), devs.clone()).unwrap();
+    a.set_log_limit(LOG_BYTES).unwrap();
+    for &d in gone {
+        a.fail_drive(d);
+    }
+    let shapes: Vec<Shape> = pool.chunks.iter().filter_map(Shape::of).collect();
+    let mut rng = Rng::new(seed);
+    let mut run =
+        Run { devs, allowed: BTreeMap::new(), log_resets: 0, whole: 0, partial: 0, lost_power: false };
+    if let Some(n) = cut {
+        fuse.arm(n);
+    }
+    for _ in 0..OPS {
+        let kind = rng.below(100);
+        if kind < 15 {
+            match a.flush() {
+                Ok(()) => run.flushed(),
+                Err(_) if fuse.tripped() => break,
+                Err(e) => panic!("a flush failed with the power on: {e:?}"),
+            }
+            continue;
+        }
+        // The first few stripes of each chunk, so that writes overlap.
+        let n = rng.below(shapes.len() as u64) as usize;
+        let start = a.map().start_of(n);
+        let (off, len) = if kind < 50 {
+            run.whole += 1;
+            let sb = shapes[n].stripe_bytes();
+            (start + rng.below(4) * sb, (1 + rng.below(3)) * sb)
+        } else {
+            run.partial += 1;
+            (start + rng.below(90) * BLOCK, (1 + rng.below(40)) * BLOCK)
+        };
+        let mut data = vec![0u8; len as usize];
+        rng.fill(&mut data);
+        match a.write(off, &data) {
+            Ok(()) => run.wrote(off, &data),
+            // With the power off reads fail too, so the write may be
+            // refused as lost data before it reaches the log. Part of
+            // it may have landed all the same.
+            Err(_) if fuse.tripped() => {
+                run.wrote(off, &data);
+                break;
+            }
+            Err(e) => panic!("a write failed with the power on: {e:?}"),
+        }
+    }
+    if !fuse.tripped() && a.flush().is_ok() {
+        run.flushed();
+    }
+    run.log_resets = a.log_resets;
+    drop(a);
+    // If the power is off, what each drive had not flushed it may lose.
+    run.lost_power = fuse.tripped();
+    fuse.disarm();
+    if run.lost_power {
+        for (i, d) in run.devs.iter().enumerate() {
+            d.crash(seed ^ (cut.unwrap_or(0) as u64) << 8 ^ i as u64);
+        }
+    }
+    run
+}
+
+/// Checks a reassembled array against what the run allows.
+fn verify(a: &mut Array<Arc<MemDev>>, run: &Run, what: &str) {
+    let mut buf = vec![0u8; B];
+    for (&n, versions) in &run.allowed {
+        a.read(n * BLOCK, &mut buf).unwrap_or_else(|e| panic!("{what}: block {n}: {e:?}"));
+        assert!(
+            versions.contains(&buf),
+            "{what}: block {n} is none of the {} things it may be",
+            versions.len()
+        );
+    }
+}
+
+/// Scrub finds nothing, and no read before it had anything to repair.
+fn clean(a: &mut Array<Arc<MemDev>>, what: &str) {
+    let report = a.scrub();
+    assert!(report.lost.is_empty(), "{what}: scrub lost {:?}", report.lost);
+    assert_eq!(report.repaired, Stats::default(), "{what}: scrub had repairs to make");
+    assert_eq!(a.stats, Stats::default(), "{what}: reads had repairs to make");
+}
+
+fn reopen(run: &Run, gone: &[DriveId]) -> Array<Arc<MemDev>> {
+    Array::assemble(present(&run.devs, gone)).expect("the array opens after a power cut")
+}
+
+/// Every cut point of the workload, with `gone` drives missing
+/// throughout. Returns how many cut points there were.
+fn every_cut(seed: u64, gone: &[DriveId]) -> i64 {
+    let mut cut = 1;
+    loop {
+        let run = run(seed, Some(cut), gone);
+        let what = format!("seed {seed}, cut {cut}, drives gone {gone:?}");
+        let mut a = reopen(&run, gone);
+        verify(&mut a, &run, &what);
+        clean(&mut a, &what);
+
+        // With everything consistent, any two more failures are fine.
+        if gone.is_empty() && cut % 5 == 0 {
+            let n = DRIVES.len() as i64;
+            let (x, y) = ((cut % n) as DriveId, ((cut / n + 1 + cut) % n) as DriveId);
+            a.fail_drive(x);
+            a.fail_drive(y);
+            verify(&mut a, &run, &format!("{what}, then drives {x} and {y} lost"));
+        }
+        if !run.lost_power {
+            eprintln!(
+                "seed {seed}, drives gone {gone:?}: {cut} cut points, {} whole-stripe and {} other writes",
+                run.whole, run.partial
+            );
+            return cut;
+        }
+        cut += 1;
+    }
+}
+
+#[test]
+fn the_workload_itself() {
+    let run = run(1, None, &[]);
+    assert!(!run.lost_power);
+    assert!(run.whole >= 3 && run.partial >= 3, "{} whole, {} other", run.whole, run.partial);
+    assert!(run.log_resets >= 2, "the log should fill and restart: {}", run.log_resets);
+    assert!(run.allowed.values().all(|v| v.len() == 1), "the last flush settled everything");
+    let mut a = reopen(&run, &[]);
+    verify(&mut a, &run, "no power cut");
+    clean(&mut a, "no power cut");
+}
+
+#[test]
+fn power_cut_at_every_step() {
+    let cuts = every_cut(1, &[]);
+    assert!(cuts > 150, "only {cuts} cut points");
+}
+
+#[test]
+fn power_cut_at_every_step_another_workload() {
+    every_cut(2, &[]);
+}
+
+#[test]
+fn power_cut_at_every_step_a_third_workload() {
+    every_cut(7, &[]);
+}
+
+#[test]
+fn power_cut_with_one_drive_gone() {
+    every_cut(3, &[1]);
+}
+
+#[test]
+fn power_cut_with_two_drives_gone() {
+    // Drives 0 and 2 hold two of the three log copies.
+    every_cut(4, &[0, 2]);
+}
+
+#[test]
+fn power_cut_again_during_recovery() {
+    // Cut the power at each of the first operations of the recovery
+    // that follows a cut in the middle of the workload.
+    let gone: [DriveId; 0] = [];
+    for cut in (40..600).step_by(37) {
+        let first = run(5, Some(cut), &gone);
+        if !first.lost_power {
+            break;
+        }
+        for again in 1..40 {
+            // Copies of the drives as the first cut left them, on a
+            // power switch of their own.
+            let fuse = Fuse::new();
+            let run = Run {
+                devs: first.devs.iter().map(|d| Arc::new(d.fork_on(fuse.clone()))).collect(),
+                ..first.clone()
+            };
+            fuse.arm(again);
+            let opened = Array::assemble(present(&run.devs, &gone));
+            let tripped = fuse.tripped();
+            drop(opened);
+            fuse.disarm();
+            if tripped {
+                for (i, d) in run.devs.iter().enumerate() {
+                    d.crash(again as u64 * 31 + i as u64);
+                }
+            }
+            let what = format!("cut {cut}, then cut {again} in recovery");
+            let mut a = reopen(&run, &gone);
+            verify(&mut a, &run, &what);
+            clean(&mut a, &what);
+        }
+    }
+}
+
+#[test]
+fn power_cut_during_a_rebuild() {
+    // The workload with drive 2 gone, then a new drive in its place,
+    // with the power cut at every third operation of the rebuild.
+    let gone = [2];
+    let base = run(6, None, &gone);
+    let size = base.devs[2].size();
+    let mut cut = 1;
+    loop {
+        let fuse = Fuse::new();
+        let mut devs: Devs = present(&base.devs, &gone)
+            .iter()
+            .map(|d| Arc::new(d.fork_on(fuse.clone())))
+            .collect();
+        let new = Arc::new(MemDev::volatile(size, fuse.clone()));
+        let mut a = Array::assemble(devs.clone()).unwrap();
+        fuse.arm(cut);
+        let _ = a.replace(2, new.clone());
+        drop(a);
+        let lost_power = fuse.tripped();
+        fuse.disarm();
+        devs.push(new);
+        if lost_power {
+            for (i, d) in devs.iter().enumerate() {
+                d.crash(cut as u64 * 131 + i as u64);
+            }
+        }
+
+        let what = format!("rebuild cut at {cut}");
+        let mut a = Array::assemble(devs.clone()).expect("the array opens after a power cut");
+        match a.pool().drives[2].state {
+            // The cut came before the pool had taken the new drive.
+            DriveState::Missing => {
+                let again = Arc::new(MemDev::volatile(size, fuse.clone()));
+                a.replace(2, again).unwrap();
+            }
+            DriveState::Rebuilding => {
+                a.resume_rebuilds().unwrap();
+            }
+            DriveState::Ok => assert!(!lost_power || cut > 10, "{what}: trusted too soon"),
+        }
+        assert_eq!(a.pool().drives[2].state, DriveState::Ok);
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        // The rebuilt drive carries its share: two others may go.
+        a.fail_drive(0);
+        a.fail_drive(1);
+        verify(&mut a, &base, &format!("{what}, then drives 0 and 1 lost"));
+        if !lost_power {
+            eprintln!("rebuild: {cut} cut points, every third tried");
+            assert!(cut > 50);
+            return;
+        }
+        cut += 3;
+    }
+}
