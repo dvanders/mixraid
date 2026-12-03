@@ -5,7 +5,9 @@
 //! simulator before it is driven by ublk.
 
 pub mod alloc;
+pub mod crc;
 pub mod layout;
+pub mod parity;
 pub mod size;
 #[cfg(test)]
 mod testutil;
