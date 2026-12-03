@@ -1,0 +1,172 @@
+# mixraid
+
+A checksummed, double-parity array for drives of mixed sizes, served as a
+Linux block device through ublk. You put any filesystem on top.
+
+**Experimental. Do not put data on it that you are not willing to lose.**
+It has not run on real disks yet: today a "drive" is a regular file.
+
+## What it does
+
+- **Mixed sizes.** Drives are cut into 1 GiB slabs. A chunk takes one
+  slab from each of several drives (data + P + Q), from the drives with
+  the most free space first, so drives of any sizes fill up together.
+  Usable space is roughly the total minus the two largest drives.
+- **Any two drives may fail.** Double parity by default (`--parity 1`
+  for single).
+- **Checksums.** Every 4 KiB block, parity included, has a CRC32C kept
+  in three places. Reads verify and repair from parity; `scrub` checks
+  everything.
+- **No write hole.** A write-ahead log, in three copies on the drives
+  themselves, makes every stripe update all-or-nothing across a power
+  cut. No separate log device is needed.
+
+## Build
+
+    cargo build --release        # target/release/mixraid
+
+Serving a device needs Linux with the `ublk_drv` module (`modprobe
+ublk_drv`, kernel 6.0 or later) and root. Everything else, including
+`plan`, `create`, `scrub` and the tests, builds and runs anywhere.
+
+## Walkthrough
+
+### 1. See what a set of drives would hold
+
+`plan` writes nothing. Sizes are `12T` (binary, as `lsblk` prints),
+`14TB` (decimal, as on the label) or bytes.
+
+    $ mixraid plan 12T 12T 12T 8T 8T 4T
+    6 drives, 56.00 TiB raw, parity 2
+
+     width   chunks          raw         data
+         6     4095    23.99 TiB    15.95 TiB
+         5     4096    20.00 TiB    11.96 TiB
+         3     4092    11.99 TiB     3.98 TiB
+
+    usable      31.90 TiB  (57.0% of raw)
+    log          4.00 GiB  x3 copies
+
+Chunks are six wide while all six drives have room, then five wide, and
+so on. If the smallest sizes leave space that no chunk can use, `plan`
+says how much and on which drives.
+
+### 2. Make a pool
+
+    $ truncate -s 12G d0.img d1.img d2.img
+    $ truncate -s 8G d3.img d4.img
+    $ truncate -s 4G d5.img
+    $ mixraid create --log 1G d?.img
+    pool 14dc2655a6df04ff, map generation 1, parity 2
+      drive 0    12.00 GiB  Ok
+      ...
+      drive 5     4.00 GiB  Ok
+    size 26.92 GiB
+
+`create` destroys what the files held. Options: `--parity 1|2`,
+`--max-width N` (most drives in one chunk, default 16), `--log SIZE`
+(default 4G; it is kept three times).
+
+### 3. Serve it and use it
+
+    # mixraid serve d?.img &
+    /dev/ublkb0
+    # mkfs.ext4 /dev/ublkb0
+    # mount /dev/ublkb0 /mnt
+
+`serve` runs in the foreground and prints the device path once it is
+there. The order of the files does not matter: each one says which
+drive of which pool it is.
+
+To stop: unmount, then
+
+    # mixraid stop 0             # the N of /dev/ublkbN
+
+### 4. Check it
+
+    $ mixraid scrub d?.img
+    4096 stripes checked
+    repaired: 0 data blocks, 0 parity blocks, 0 checksums; 0 stripes with parity that did not match
+
+`scrub` reads every written stripe, verifies every block against its
+checksums and parity against data, and repairs what it can. It works on
+a pool that is **not** being served. It exits non-zero if a stripe could
+not be restored.
+
+### 5. Lose a drive, replace it
+
+A pool starts with up to two drives missing: just leave them out.
+
+    # mixraid serve d0.img d1.img d3.img d4.img d5.img     # d2 is gone
+
+Reads rebuild the missing data from parity, and writes carry on. To get
+back to full strength, stop the device and rebuild onto a new file at
+least as big:
+
+    $ truncate -s 12G new2.img
+    $ mixraid replace 2 new2.img d0.img d1.img d3.img d4.img d5.img
+    rebuilt 5537 stripes onto new2.img
+
+From then on `new2.img` is drive 2. An interrupted rebuild carries on
+the next time the pool is opened with the new file among the others.
+
+**Careful:** opening a pool without one of its drives (`serve`, `scrub`,
+`status`, `replace`) records that drive as gone. It cannot simply be
+added back afterwards; it has to be rebuilt with `replace`. Name all the
+files unless a drive really is lost. A pool missing more drives than it
+has parity refuses to open.
+
+## Commands
+
+    mixraid plan    [--parity 1|2] [--max-width N] [--log SIZE] DRIVE_SIZE...
+    mixraid create  [--parity 1|2] [--max-width N] [--log SIZE] FILE...
+    mixraid serve   FILE...
+    mixraid stop    N
+    mixraid scrub   FILE...
+    mixraid replace N NEW FILE...
+    mixraid status  FILE...
+
+## Durability
+
+mixraid behaves like a disk with a write cache: a write is guaranteed to
+survive a power cut once a later flush has returned. Filesystems send
+those flushes on `fsync` and on journal commits. After a power cut, the
+log is replayed when the pool is next opened, and every stripe is
+consistent again: blocks hold either their old or their new contents,
+never a mix that parity cannot explain.
+
+Known gap: a power cut and a drive failure at the same moment can turn
+an unflushed whole-stripe write into zeros on that drive's part of the
+stripe.
+
+## Tests
+
+    cargo test
+
+runs the core on drives in memory: random workloads against a model,
+every pair of drives failed, silent corruption, unreadable sectors, lost
+writes, and a power cut at every drive operation of several workloads,
+during recovery and during a rebuild. The core has no dependencies; the
+ublk server is Linux-only.
+
+## Not there yet
+
+- Real disks: only regular files are accepted (no O_DIRECT yet).
+- Drive write errors are not handled.
+- Adding and removing drives, rebalancing.
+- Scrub and replace while the pool is served.
+- More than one thread; discard.
+
+The design, as first drafted, is in `docs/design/index.html`. It
+predates the code and differs from it in details.
+
+## License
+
+Licensed under either of the Apache License, Version 2.0
+([LICENSE-APACHE](LICENSE-APACHE)) or the MIT license
+([LICENSE-MIT](LICENSE-MIT)), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
