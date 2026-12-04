@@ -19,7 +19,9 @@ const MAGIC_MAP: u64 = 0x3150_414d_5258_494d; // "MIXRMAP1"
 /// Format features a pool may use that an older mixraid must not
 /// touch. They are bits in every superblock and map header; a pool
 /// with a bit this build does not know is refused, unharmed. None yet.
-pub const KNOWN_INCOMPAT: u64 = INCOMPAT_TABLE;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_TABLE | INCOMPAT_REMOVED;
+/// A drive of the pool has been taken out of it.
+pub const INCOMPAT_REMOVED: u64 = 2;
 /// The pool map carries a table of the block device's pieces, and may
 /// have chunks that were given up.
 pub const INCOMPAT_TABLE: u64 = 1;
@@ -141,6 +143,9 @@ pub fn encode_map(pool: &Pool) -> Vec<u8> {
     // A pool that was never repacked is written as it always was, for
     // older versions to read.
     let mut incompat = INCOMPAT;
+    if pool.drives.iter().any(|d| d.state == DriveState::Removed) {
+        incompat |= INCOMPAT_REMOVED;
+    }
     if !pool.is_plain() {
         incompat |= INCOMPAT_TABLE;
         body.extend((pool.table.len() as u32).to_le_bytes());

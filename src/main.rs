@@ -31,6 +31,16 @@ mixraid add NEW FILE...
 mixraid rebalance FILE...
     Carries on with an add that was interrupted. Name every file, the
     added one too.
+mixraid shrink SIZE FILE...
+    Cuts the device of a pool that is not being served down to SIZE,
+    rounded up to a whole slab's worth. What is stored past the new end
+    is gone: shrink the filesystem first, to SIZE or less.
+mixraid remove N FILE...
+    Takes drive N out of a pool that is not being served, moving what it
+    holds to the others. N may be a drive that is missing; else name its
+    file with the rest. If the others have too little room, says how
+    small the device must be made first. If interrupted, the same
+    command carries on.
 mixraid status FILE...
     Shows a pool's drives and size, as its map on FILE has them. Changes
     nothing, and works while the pool is served.
@@ -59,6 +69,8 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("replace") => replace(&args[1..]),
         Some("add") => add(&args[1..]),
         Some("rebalance") => rebalance(&mut assemble(&args[1..])?),
+        Some("shrink") => shrink(&args[1..]),
+        Some("remove") => remove(&args[1..]),
         Some("status") => status(&args[1..]),
         Some("-h" | "--help" | "help") | None => {
             println!("{USAGE}");
@@ -145,7 +157,7 @@ fn status(args: &[String]) -> Result<(), String> {
     let (pool, here) = Array::look(devs).map_err(|e| format!("cannot read the pool: {e:?}"))?;
     println!("pool {:016x}, map generation {}, parity {}", pool.id, pool.generation, pool.policy.parity);
     for (d, here) in pool.drives.iter().zip(here) {
-        let absent = if here || d.state == DriveState::Missing { "" } else { "  (not among the files)" };
+        let absent = if here || d.state.gone() { "" } else { "  (not among the files)" };
         println!("  drive {} {:>12}  {:?}{absent}", d.id, size::show(d.bytes), d.state);
     }
     println!("size {}", size::show(mixraid::geom::AddrMap::new(&pool).size()));
@@ -190,6 +202,60 @@ fn replace(args: &[String]) -> Result<(), String> {
     let rebuilt = a.replace(n, dev).map_err(|e| format!("rebuild: {e:?}"))?;
     println!("rebuilt {rebuilt} stripes onto {new}");
     describe(&a);
+    Ok(())
+}
+
+fn shrink(args: &[String]) -> Result<(), String> {
+    let [to, rest @ ..] = args else {
+        return Err(format!("shrink needs the new size and the pool's files\n{USAGE}"));
+    };
+    let to = size::parse(to)?;
+    let mut a = assemble(rest)?;
+    let before = a.size();
+    a.shrink(to).map_err(|e| format!("shrink: {e:?}"))?;
+    describe(&a);
+    println!("smaller by {} ({} bytes now)", size::show(before - a.size()), a.size());
+    Ok(())
+}
+
+fn remove(args: &[String]) -> Result<(), String> {
+    use mixraid::array::Error;
+    use std::io::Write;
+    let [n, rest @ ..] = args else {
+        return Err(format!("remove needs a drive number and the pool's files\n{USAGE}"));
+    };
+    let n: u16 = n.parse().map_err(|_| "remove: the drive number comes first")?;
+    let mut a = assemble(rest)?;
+    let before = a.size();
+    let steps = a.remove(n, |n| {
+        eprint!("\r{n} steps");
+        let _ = std::io::stderr().flush();
+    });
+    match steps {
+        Ok(steps) => {
+            if steps > 0 {
+                eprintln!();
+            }
+            println!("drive {n} is out of the pool; its file is no longer part of it");
+        }
+        Err(Error::NoRoom) => {
+            let fits = a.size_without(n).unwrap_or(0);
+            return Err(format!(
+                "the other drives have too little room for what drive {n} holds.\n\
+                 Without it the device can be {fits} bytes ({}) at most; it is {before} bytes.\n\
+                 Shrink the filesystem to that or less, then: mixraid shrink {fits} FILE...",
+                size::show(fits)
+            ));
+        }
+        Err(Error::CannotRemove) => {
+            return Err(format!("drive {n} cannot be taken out: no such drive, or too few would be left"));
+        }
+        Err(e) => return Err(format!("remove: {e:?}")),
+    }
+    describe(&a);
+    if a.size() > before {
+        println!("grown by {}; grow the filesystem once the pool is served", size::show(a.size() - before));
+    }
     Ok(())
 }
 

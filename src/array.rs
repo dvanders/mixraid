@@ -43,7 +43,7 @@
 //! writes (every write is logged in full).
 
 use crate::alloc::{
-    drive_uuid, Chunk, ChunkId, ChunkKind, DriveId, DriveState, Pool, LOG_COPIES,
+    drive_uuid, Chunk, ChunkId, ChunkKind, DriveId, DriveState, Pool, Step, LOG_COPIES,
 };
 use crate::crc::crc32c;
 use crate::dev::Dev;
@@ -92,6 +92,13 @@ pub enum Error {
     /// The pool uses a format feature this build does not know. Nothing
     /// is changed.
     TooNew,
+    /// The drive cannot be taken out: there is no such drive in the
+    /// pool, or too few would be left for a chunk or for the log.
+    CannotRemove,
+    /// The other drives have too little free space for what the drive
+    /// holds. Nothing is changed; the device must be made smaller
+    /// first.
+    NoRoom,
 }
 
 /// Blocks put right, by what was wrong with them.
@@ -444,7 +451,7 @@ impl<D: Dev> Array<D> {
             let expected = pool
                 .drives
                 .get(i)
-                .is_some_and(|d| d.uuid == sb.uuid && d.state != DriveState::Missing);
+                .is_some_and(|d| d.uuid == sb.uuid && !d.state.gone());
             if expected && slots[i].is_none() {
                 slots[i] = Some(dev);
             }
@@ -473,12 +480,12 @@ impl<D: Dev> Array<D> {
         // ones.
         let mut given_up = 0;
         for (d, slot) in pool.drives.iter_mut().zip(&slots) {
-            if slot.is_none() && d.state != DriveState::Missing {
+            if slot.is_none() && !d.state.gone() {
                 d.state = DriveState::Missing;
                 given_up += 1;
             }
         }
-        let without = pool.drives.iter().filter(|d| d.state != DriveState::Ok).count();
+        let without = pool.drives.iter().filter(|d| d.state.lacking()).count();
         if given_up > 0 && without > pool.policy.parity as usize {
             return Err(Error::TooFewDrives);
         }
@@ -977,7 +984,7 @@ impl<D: Dev> Array<D> {
                 .pool
                 .drives
                 .iter()
-                .filter(|d| d.state != DriveState::Ok || d.id == drive)
+                .filter(|d| d.state.lacking() || d.id == drive)
                 .count();
             if without > self.pool.policy.parity as usize {
                 result = Err(Error::Io);
@@ -1724,7 +1731,7 @@ impl<D: Dev> Array<D> {
             Superblock::parse(&blk)
         })?;
         let d = self.pool.drives.get(sb.index as usize)?;
-        (sb.pool == self.pool.id && d.uuid == sb.uuid && d.state != DriveState::Missing)
+        (sb.pool == self.pool.id && d.uuid == sb.uuid && !d.state.gone())
             .then_some(sb.index)
     }
 
@@ -1872,18 +1879,131 @@ impl<D: Dev> Array<D> {
             self.written[new as usize].fill(0);
             return Err(Error::Io);
         }
-        let old: std::collections::BTreeSet<ChunkId> =
-            from.iter().map(|&i| self.pool.table[i].0).collect();
-        for (piece, &i) in from.iter().enumerate() {
-            self.pool.table[i] = (new, piece as u16);
-        }
-        for id in old {
-            if self.pool.pieces_used(id) == 0 {
-                self.pool.free_chunk(id).expect("a data chunk not in use");
-                self.written[id as usize].fill(0);
-            }
+        for id in self.pool.switch(new, from) {
+            self.written[id as usize].fill(0);
         }
         self.map = AddrMap::new(&self.pool);
+        self.write_map()
+    }
+
+    /// Cuts the device down to `bytes`, rounded up to whole pieces of
+    /// a slab's payload, and frees the chunks that leaves empty. What
+    /// was stored past the new end is gone: the filesystem must have
+    /// been made smaller first. Returns the pieces cut off.
+    pub fn shrink(&mut self, bytes: u64) -> Result<u64, Error> {
+        let pieces = bytes.div_ceil(crate::layout::slab_payload()) as usize;
+        if pieces == 0 {
+            return Err(Error::OutOfRange);
+        }
+        let cut = self.pool.table.len().saturating_sub(pieces);
+        if cut == 0 {
+            return Ok(0);
+        }
+        self.close_open()?;
+        self.checkpoint()?;
+        for id in self.pool.shrink_to(pieces) {
+            self.written[id as usize].fill(0);
+        }
+        self.map = AddrMap::new(&self.pool);
+        self.write_map()?;
+        Ok(cut as u64)
+    }
+
+    /// The largest size of the device at which `drive` could be taken
+    /// out; `None` if it cannot be at any size.
+    pub fn size_without(&self, drive: DriveId) -> Option<u64> {
+        if self.pool.drives.get(drive as usize).is_none_or(|d| d.state == DriveState::Removed) {
+            return None;
+        }
+        Some(self.pool.pieces_without(drive)? as u64 * crate::layout::slab_payload())
+    }
+
+    /// Takes a drive out of the pool: everything it holds goes to the
+    /// others, slab by slab where a drive has room that holds none of
+    /// the chunk, else by repacking the chunk's pieces into narrower
+    /// chunks on the drives that stay. A drive that is missing can be
+    /// taken out too; what it held is worked out from the others.
+    /// Then free space is made chunks of. Returns the steps taken;
+    /// `each` is told after every one how many are done.
+    ///
+    /// `NoRoom`, with nothing changed, if the others cannot hold it
+    /// all. Every step is all-or-nothing across a power cut, and a
+    /// removal that was cut short carries on when asked again.
+    pub fn remove(&mut self, drive: DriveId, mut each: impl FnMut(u64)) -> Result<u64, Error> {
+        let i = drive as usize;
+        if self.pool.drives.get(i).is_none_or(|d| d.state == DriveState::Removed) {
+            return Err(Error::CannotRemove);
+        }
+        self.close_open()?;
+        self.checkpoint()?;
+        match self.pool.pieces_without(drive) {
+            None => return Err(Error::CannotRemove),
+            Some(pieces) if pieces < self.pool.table.len() => return Err(Error::NoRoom),
+            Some(_) => {}
+        }
+        self.pool.drives[i].leaving = true;
+        let mut steps = 0;
+        let emptied = loop {
+            let done = match self.pool.leave_step(drive) {
+                Step::Done => break Ok(()),
+                Step::NoRoom => break Err(Error::NoRoom),
+                Step::Move(chunk, member, to) => self.move_slab(chunk, member, to).map(|_| ()),
+                Step::Log(chunk, member, to) => self.move_log(chunk, member, to),
+                Step::Repack(new, from) => {
+                    let done = self.repack(new, &from);
+                    if done.is_err() {
+                        let _ = self.pool.free_chunk(new);
+                    }
+                    done
+                }
+            };
+            if let Err(e) = done {
+                break Err(e);
+            }
+            steps += 1;
+            each(steps);
+        };
+        self.pool.drives[i].leaving = false;
+        emptied?;
+        self.checkpoint()?;
+        self.pool.drives[i].state = DriveState::Removed;
+        let dev = self.devs[i].take();
+        self.write_map()?;
+        if let Some(dev) = dev {
+            // It is no drive of the pool's any more, and should not
+            // look like one. The map has the last word either way.
+            let zero = vec![0u8; B];
+            let _ = dev.write(0, &zero);
+            let _ = dev.write(tail_super(dev.size()), &zero);
+            let _ = dev.flush();
+        }
+        self.grow()?;
+        Ok(steps)
+    }
+
+    /// Moves a member of a log chunk to drive `to`. The log is empty
+    /// at a checkpoint, and a restart checks whatever it reads of it
+    /// and tries every copy, so a new slab's old contents do no harm.
+    /// It is given the log's start all the same, to be a third good
+    /// copy of it at once and not only from the next checkpoint on.
+    fn move_log(&mut self, chunk: ChunkId, member: usize, to: DriveId) -> Result<(), Error> {
+        self.checkpoint()?;
+        let c = self.pool.chunks[chunk as usize].clone();
+        let new = self.pool.move_target(chunk, member, to).map_err(|_| Error::CannotMove)?;
+        let mut start = vec![0u8; APPLY_RUN];
+        let read = c.members.iter().any(|m| {
+            self.readable(m.drive).is_some_and(|dev| dev.read(slab_offset(*m), &mut start).is_ok())
+        });
+        if !read {
+            return Err(Error::Io);
+        }
+        self.dw(to, slab_offset(new), &start);
+        self.flush_drives();
+        self.evict()?;
+        if self.writable(to).is_none() {
+            return Err(Error::Io);
+        }
+        self.pool.move_member(chunk, member, to).map_err(|_| Error::CannotMove)?;
         self.write_map()
     }
 
@@ -2933,6 +3053,102 @@ mod tests {
             }
         }
         assert_eq!(a.scrub().repaired, Stats::default());
+    }
+
+    /// Checks that `drive` is out of the pool and holds none of it.
+    fn is_out(a: &Array<Arc<MemDev>>, drive: DriveId) {
+        assert_eq!(a.pool().drives[drive as usize].state, DriveState::Removed);
+        for c in &a.pool().chunks {
+            assert!(c.members.iter().all(|m| m.drive != drive), "chunk {} is still on drive {drive}", c.id);
+        }
+    }
+
+    #[test]
+    fn a_drive_is_taken_out_of_the_pool() {
+        // Six drives of seven slabs, with the log on the first three:
+        // every chunk is on every drive, so none can go slab by slab.
+        let (mut a, devs) = make(2, &[7, 7, 7, 7, 7, 7]);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(80), 200);
+        a.flush().unwrap();
+        let size = a.size();
+        assert_eq!(a.remove(9, |_| ()), Err(Error::CannotRemove));
+        assert_eq!(a.remove(0, |_| ()), Err(Error::NoRoom), "a full pool cannot do with less");
+        assert!(a.pool().drives.iter().all(|d| d.state == DriveState::Ok && !d.leaving));
+        model.check(&mut a);
+
+        // Made as much smaller as it has to be, and no more.
+        let fits = a.size_without(0).unwrap();
+        assert!(fits < size && fits > size / 2, "{fits} of {size}");
+        let piece = crate::layout::slab_payload();
+        assert_eq!(a.shrink(fits + piece), Ok((size - fits) / piece - 1));
+        assert_eq!(a.remove(0, |_| ()), Err(Error::NoRoom), "one piece too many");
+        assert_eq!(a.shrink(fits), Ok(1));
+        assert_eq!(a.shrink(fits), Ok(0));
+        assert_eq!(a.size(), fits);
+        model.0.retain(|n, _| n * BLOCK < fits);
+        model.check(&mut a);
+
+        let mut told = 0;
+        let steps = a.remove(0, |n| told = n).unwrap();
+        assert!(steps > 0 && told == steps);
+        is_out(&a, 0);
+        assert!(a.size() >= fits);
+        assert_eq!(a.remove(0, |_| ()), Err(Error::CannotRemove));
+        model.check(&mut a);
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+
+        // It is not missed: the five that are left are the whole pool,
+        // and any two of them may go.
+        drop(a);
+        let mut b = Array::assemble(devs[1..].to_vec()).unwrap();
+        is_out(&b, 0);
+        assert!(b.pool().drives[1..].iter().all(|d| d.state == DriveState::Ok));
+        model.check(&mut b);
+        scribble(&mut b, &mut model, &mut Rng::new(81), 150);
+        b.flush().unwrap();
+        for x in 1..6 {
+            for y in x..6 {
+                let (mut c, _) = fork(&mut b, &devs);
+                c.fail_drive(x);
+                c.fail_drive(y);
+                model.check(&mut c);
+            }
+        }
+        // The drive that left does not pass for one of the pool's, and
+        // a new one can be added in its stead.
+        assert_eq!(b.member(&devs[0]), None);
+        assert_eq!(b.add(Arc::new(MemDev::new(drive_bytes(7)))), Ok(6));
+        let (_, _, _) = b.rebalance(|_| ()).unwrap();
+        assert!(b.size() > fits);
+        model.check(&mut b);
+        assert_eq!(b.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn a_missing_drive_is_taken_out_instead_of_replaced() {
+        let (mut a, devs, mut model) = mixed(82, 120);
+        a.fail_drive(1);
+        scribble(&mut a, &mut model, &mut Rng::new(83), 60);
+        a.flush().unwrap();
+        let fits = a.size_without(1).unwrap();
+        assert!(fits < a.size());
+        a.shrink(fits).unwrap();
+        model.0.retain(|n, _| n * BLOCK < fits);
+        a.remove(1, |_| ()).unwrap();
+        is_out(&a, 1);
+        model.check(&mut a);
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        // Whole again without it: two more may go.
+        for (x, y) in [(0, 2), (3, 4), (2, 5), (0, 0)] {
+            let (mut b, _) = fork(&mut a, &devs);
+            assert_eq!(b.pool().drives[x as usize].state, DriveState::Ok);
+            b.fail_drive(x);
+            b.fail_drive(y);
+            model.check(&mut b);
+        }
     }
 
     #[test]

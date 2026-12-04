@@ -67,11 +67,41 @@ pub enum DriveState {
     Rebuilding = 1,
     /// Gone. If it turns up again it is stale and is not used.
     Missing = 2,
+    /// Taken out of the pool: it holds nothing, and is not missed.
+    Removed = 3,
+}
+
+/// One step of emptying a drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// This member of a data chunk moves to that drive.
+    Move(ChunkId, usize, DriveId),
+    /// This member of a log chunk moves to that drive.
+    Log(ChunkId, usize, DriveId),
+    /// This new chunk takes over these entries of the table.
+    Repack(ChunkId, Vec<usize>),
+    /// The drive holds nothing.
+    Done,
+    /// There is nowhere to put what it holds.
+    NoRoom,
 }
 
 impl DriveState {
+    /// Whether the pool has given the drive up or let it go: if it
+    /// turns up it is not used.
+    pub fn gone(self) -> bool {
+        matches!(self, DriveState::Missing | DriveState::Removed)
+    }
+
+    /// Whether the pool is without data this drive should hold.
+    pub fn lacking(self) -> bool {
+        matches!(self, DriveState::Missing | DriveState::Rebuilding)
+    }
+
     pub fn from_u8(v: u8) -> Option<DriveState> {
-        [DriveState::Ok, DriveState::Rebuilding, DriveState::Missing].into_iter().find(|s| *s as u8 == v)
+        [DriveState::Ok, DriveState::Rebuilding, DriveState::Missing, DriveState::Removed]
+            .into_iter()
+            .find(|s| *s as u8 == v)
     }
 }
 
@@ -93,6 +123,9 @@ pub struct Drive {
     /// Free slab numbers, highest first, so `pop` hands out the lowest.
     free: Vec<u32>,
     slabs: u32,
+    /// Being emptied: nothing new goes here. Not kept in the map; a
+    /// removal that was cut short is asked for again.
+    pub leaving: bool,
 }
 
 impl Drive {
@@ -175,6 +208,7 @@ impl Pool {
                     state: DriveState::Ok,
                     free: (0..slabs).rev().collect(),
                     slabs,
+                    leaving: false,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -299,7 +333,7 @@ impl Pool {
     /// never fewer than `min`. Nothing is taken on failure.
     fn take(&mut self, min: usize, want: usize, kind: ChunkKind) -> Option<ChunkId> {
         let mut order: Vec<usize> = (0..self.drives.len())
-            .filter(|&i| self.drives[i].state == DriveState::Ok && !self.drives[i].free.is_empty())
+            .filter(|&i| self.takes(self.drives[i].id) && !self.drives[i].free.is_empty())
             .collect();
         if order.len() < min {
             return None;
@@ -402,6 +436,7 @@ impl Pool {
             state: DriveState::Ok,
             free: (0..slabs).rev().collect(),
             slabs,
+            leaving: false,
         });
         Ok(id)
     }
@@ -413,7 +448,7 @@ impl Pool {
     /// first. `None` when no such move is left.
     pub fn level_move(&self) -> Option<(ChunkId, usize, DriveId)> {
         let mut by_free: Vec<&Drive> =
-            self.drives.iter().filter(|d| d.state == DriveState::Ok).collect();
+            self.drives.iter().filter(|d| self.takes(d.id)).collect();
         by_free.sort_by_key(|d| (d.free.len(), d.id));
         for to in by_free.iter().rev() {
             for from in &by_free {
@@ -452,14 +487,157 @@ impl Pool {
         }
         let mut from: Vec<usize> =
             (0..self.table.len()).filter(|&i| width(self, self.table[i].0) < w).collect();
+        let used = self.used();
         from.sort_by_key(|&i| {
             let (id, piece) = self.table[i];
             let c = &self.chunks[id as usize];
-            let whole = self.pieces_used(id) == c.pieces() as usize;
+            let whole = used[id as usize] == c.pieces() as usize;
             (whole, c.width(), std::cmp::Reverse(id), piece)
         });
         from.truncate(self.chunks[new as usize].pieces() as usize);
         Some((new, from))
+    }
+
+    /// How many of each chunk's pieces the table uses.
+    fn used(&self) -> Vec<usize> {
+        let mut used = vec![0; self.chunks.len()];
+        for e in &self.table {
+            used[e.0 as usize] += 1;
+        }
+        used
+    }
+
+    /// Whether new slabs may be taken on this drive.
+    fn takes(&self, drive: DriveId) -> bool {
+        let d = &self.drives[drive as usize];
+        d.state == DriveState::Ok && !d.leaving
+    }
+
+    /// Has the table name the pieces of `new` in place of its entries
+    /// `from`, and gives up the chunks left with nothing in use.
+    /// Returns those.
+    pub fn switch(&mut self, new: ChunkId, from: &[usize]) -> Vec<ChunkId> {
+        let old: std::collections::BTreeSet<ChunkId> = from.iter().map(|&i| self.table[i].0).collect();
+        for (piece, &i) in from.iter().enumerate() {
+            self.table[i] = (new, piece as u16);
+        }
+        let used = self.used();
+        let empty: Vec<ChunkId> = old.into_iter().filter(|&id| used[id as usize] == 0).collect();
+        for &id in &empty {
+            self.free_chunk(id).expect("a data chunk not in use");
+        }
+        empty
+    }
+
+    /// Cuts the block device down to `pieces` pieces, giving up the
+    /// chunks left with nothing in use. Returns those.
+    pub fn shrink_to(&mut self, pieces: usize) -> Vec<ChunkId> {
+        self.table.truncate(pieces);
+        let used = self.used();
+        let empty: Vec<ChunkId> = self
+            .chunks
+            .iter()
+            .filter(|c| c.pieces() > 0 && used[c.id as usize] == 0)
+            .map(|c| c.id)
+            .collect();
+        for &id in &empty {
+            self.free_chunk(id).expect("a data chunk not in use");
+        }
+        empty
+    }
+
+    /// The next step of emptying `drive`, which must be marked as
+    /// leaving. A slab moves to another drive if one has room and no
+    /// slab of the chunk yet, the one with the most room; a chunk
+    /// that is on every drive already has its pieces repacked into a
+    /// new chunk on the drives that stay. A `Repack` step has taken
+    /// its new chunk; nothing else is changed here.
+    pub fn leave_step(&mut self, drive: DriveId) -> Step {
+        let target = |p: &Pool, c: &Chunk| {
+            p.drives
+                .iter()
+                .filter(|d| p.takes(d.id) && !d.free.is_empty() && c.members.iter().all(|m| m.drive != d.id))
+                .max_by_key(|d| (d.free.len(), std::cmp::Reverse(d.id)))
+                .map(|d| d.id)
+        };
+        let on = |c: &Chunk| c.members.iter().position(|m| m.drive == drive);
+        for c in self.chunks.iter().filter(|c| c.kind == ChunkKind::Log) {
+            if let Some(member) = on(c) {
+                return match target(self, c) {
+                    Some(to) => Step::Log(c.id, member, to),
+                    None => Step::NoRoom,
+                };
+            }
+        }
+        let mut stuck = false;
+        for c in self.chunks.iter().rev().filter(|c| c.pieces() > 0) {
+            if let Some(member) = on(c) {
+                match target(self, c) {
+                    Some(to) => return Step::Move(c.id, member, to),
+                    None => stuck = true,
+                }
+            }
+        }
+        if !stuck {
+            return Step::Done;
+        }
+        let Some(new) = self.alloc_spare() else { return Step::NoRoom };
+        let used = self.used();
+        let mut from: Vec<usize> = (0..self.table.len())
+            .filter(|&i| on(&self.chunks[self.table[i].0 as usize]).is_some())
+            .collect();
+        // The chunks with the least in use first: they are the soonest
+        // emptied, and an empty chunk's slabs are room for the next.
+        from.sort_by_key(|&i| {
+            let (id, piece) = self.table[i];
+            (used[id as usize], std::cmp::Reverse(id), piece)
+        });
+        from.truncate(self.chunks[new as usize].pieces() as usize);
+        Step::Repack(new, from)
+    }
+
+    /// Whether `drive` can be emptied with the room there is, by
+    /// trying it on a copy of the pool.
+    pub fn can_leave(&self, drive: DriveId) -> bool {
+        let mut pool = self.clone();
+        pool.drives[drive as usize].leaving = true;
+        loop {
+            match pool.leave_step(drive) {
+                Step::Done => return true,
+                Step::NoRoom => return false,
+                Step::Move(chunk, member, to) | Step::Log(chunk, member, to) => {
+                    pool.move_member(chunk, member, to).expect("a step that fits");
+                }
+                Step::Repack(new, from) => {
+                    pool.switch(new, &from);
+                }
+            }
+        }
+    }
+
+    /// The largest size of the block device, in pieces, at which
+    /// `drive` can be emptied: its size now, or less if the block
+    /// device must be cut down first. `None` if not even an empty
+    /// pool could do without the drive.
+    pub fn pieces_without(&self, drive: DriveId) -> Option<usize> {
+        let fits = |pieces: usize| {
+            let mut pool = self.clone();
+            pool.shrink_to(pieces);
+            pool.can_leave(drive)
+        };
+        if !fits(0) {
+            return None;
+        }
+        let (mut yes, mut no) = (0, self.table.len() + 1);
+        while no - yes > 1 {
+            let mid = (yes + no) / 2;
+            if fits(mid) {
+                yes = mid;
+            } else {
+                no = mid;
+            }
+        }
+        Some(yes)
     }
 
     /// Pieces of data chunks that the table does not use.
@@ -641,6 +819,67 @@ mod tests {
         // Two chunks six wide: four data slabs each.
         assert_eq!((data_slabs(&p), p.stranded_slabs()), (before + 8, 0));
         assert_eq!(p.chunks.last().unwrap().width(), 6);
+    }
+
+    #[test]
+    fn a_drive_can_leave_once_the_device_is_small_enough() {
+        let d = 8 * layout::SLAB + layout::RESERVED_HEAD + layout::RESERVED_TAIL;
+        // Five drives, then a sixth, levelled into, the chunks repacked
+        // wide and the room used: a pool whose table is out of order.
+        let mut p = Pool::new(Policy::default(), &[d; 5]).unwrap();
+        p.alloc_log(1).unwrap();
+        p.fill();
+        p.add_drive(d, 1).unwrap();
+        while let Some((c, m, to)) = p.level_move() {
+            p.move_member(c, m, to).unwrap();
+        }
+        let mut widened = 0;
+        while let Some((new, from)) = p.widen_step() {
+            p.switch(new, &from);
+            widened += 1;
+        }
+        assert!(widened > 3);
+        let spare = p.spare_pieces();
+        p.table.extend(spare);
+        p.fill();
+        assert_eq!(p.table.len(), 29);
+        assert!(!p.is_plain());
+
+        for drive in 0..6 {
+            assert!(!p.can_leave(drive), "the pool is full");
+            // Five drives' 37 slabs hold 21 pieces in chunks of five.
+            // Less fits while old chunks and new are both there.
+            let fits = p.pieces_without(drive).unwrap();
+            assert!((17..=21).contains(&fits), "drive {drive}: {fits} pieces");
+            for n in 0..=p.table.len() {
+                let mut q = p.clone();
+                q.shrink_to(n);
+                assert_eq!(q.can_leave(drive), n <= fits, "drive {drive} at {n} pieces");
+            }
+            // Emptied for real: nothing of it is left in use.
+            let mut q = p.clone();
+            q.shrink_to(fits);
+            q.drives[drive as usize].leaving = true;
+            loop {
+                match q.leave_step(drive) {
+                    Step::Done => break,
+                    Step::NoRoom => panic!("it fitted"),
+                    Step::Move(c, m, to) | Step::Log(c, m, to) => {
+                        q.move_member(c, m, to).unwrap();
+                    }
+                    Step::Repack(new, from) => {
+                        q.switch(new, &from);
+                    }
+                }
+            }
+            assert_eq!(q.table.len(), fits);
+            assert!(q.chunks.iter().all(|c| c.members.iter().all(|m| m.drive != drive)));
+            assert_eq!(q.drives[drive as usize].free_slabs(), 8);
+        }
+        // Of three drives none can go: the log wants three.
+        let mut small = Pool::new(Policy::default(), &[d; 3]).unwrap();
+        small.alloc_log(1).unwrap();
+        assert_eq!(small.pieces_without(0), None);
     }
 
     #[test]

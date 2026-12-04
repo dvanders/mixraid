@@ -350,6 +350,7 @@ fn power_cut_during_a_rebuild() {
                 a.resume_rebuilds().unwrap();
             }
             DriveState::Ok => assert!(!lost_power || cut > 10, "{what}: trusted too soon"),
+            DriveState::Removed => panic!("{what}: nobody took it out"),
         }
         assert_eq!(a.pool().drives[2].state, DriveState::Ok);
         verify(&mut a, &base, &what);
@@ -565,6 +566,90 @@ fn power_cut_while_chunks_are_widened() {
                 "widen: {cut} cut points, every third tried; none repacked {before}, some {partly}, most {done}"
             );
             assert!(before > 0 && partly > 0 && done > 0);
+            return;
+        }
+        cut += 3;
+    }
+}
+
+#[test]
+fn power_cut_while_a_drive_is_taken_out() {
+    // The workload on three chunks across six drives, with room to
+    // spare; then drive 0, which holds a slab of every chunk and of
+    // the log, is taken out, with the power cut at every third
+    // operation of that.
+    let sizes = vec![6 * SLAB + RESERVED_HEAD + RESERVED_TAIL; 6];
+    let mut pool = Pool::new(Policy::default(), &sizes).unwrap().with_id(0xC0FFEE);
+    pool.alloc_log(1).unwrap();
+    for _ in 0..3 {
+        pool.alloc_chunk().unwrap();
+    }
+    let base = run_on(pool, 17, None, &[]);
+    let mut cut = 1;
+    let (mut there, mut out) = (0, 0);
+    loop {
+        let fuse = Fuse::new();
+        let devs: Devs = base.devs.iter().map(|d| Arc::new(d.fork_on(fuse.clone()))).collect();
+        let mut a = Array::assemble(devs.clone()).unwrap();
+        fuse.arm(cut);
+        let removed = a.remove(0, |_| ());
+        drop(a);
+        let lost_power = fuse.tripped();
+        fuse.disarm();
+        if lost_power {
+            for (i, d) in devs.iter().enumerate() {
+                d.crash(cut as u64 * 229 + i as u64);
+            }
+        }
+
+        let what = format!("remove cut at {cut}");
+        let mut a = Array::assemble(devs.clone()).expect("the array opens after a power cut");
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        let states: Vec<_> = a.pool().drives.iter().map(|d| d.state).collect();
+        assert!(states[1..].iter().all(|&s| s == DriveState::Ok), "{what}: {states:?}");
+        for c in &a.pool().chunks {
+            assert!(c.pieces() == 0 || a.pool().pieces_used(c.id) > 0, "{what}: chunk {} is in limbo", c.id);
+        }
+        // Asked again, it finishes.
+        match states[0] {
+            DriveState::Ok => {
+                there += 1;
+                a.remove(0, |_| ()).unwrap();
+            }
+            DriveState::Removed => {
+                out += 1;
+                // The pool may not have grown into the room yet.
+                a.rebalance(|_| ()).unwrap();
+            }
+            other => panic!("{what}: drive 0 is {other:?}"),
+        }
+        assert_eq!(a.pool().drives[0].state, DriveState::Removed, "{what}");
+        assert!(a.pool().chunks.iter().all(|c| c.members.iter().all(|m| m.drive != 0)), "{what}");
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        let (x, y) = (1 + (cut % 5) as DriveId, 1 + ((cut / 5 + 1 + cut) % 5) as DriveId);
+        a.fail_drive(x);
+        a.fail_drive(y);
+        verify(&mut a, &base, &format!("{what}, then drives {x} and {y} lost"));
+        // The log is where a restart looks for it: a write that was
+        // flushed survives a power cut that loses what was in place.
+        let mut data = vec![0u8; 24 * B];
+        Rng::new(cut as u64).fill(&mut data);
+        a.write(7 * BLOCK, &data).unwrap();
+        a.flush().unwrap();
+        drop(a);
+        for (i, d) in devs.iter().enumerate() {
+            d.crash(cut as u64 * 233 + i as u64);
+        }
+        let mut a = Array::assemble(devs[1..].to_vec()).expect("the array opens without the drive");
+        let mut got = vec![0u8; data.len()];
+        a.read(7 * BLOCK, &mut got).unwrap();
+        assert!(got == data, "{what}: a flushed write was lost with the log moved");
+        if !lost_power {
+            assert!(removed.unwrap() > 3);
+            eprintln!("remove: {cut} cut points, every third tried; still in {there}, out {out}");
+            assert!(there > 5 && out > 0);
             return;
         }
         cut += 3;

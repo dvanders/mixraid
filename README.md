@@ -165,6 +165,39 @@ Each slab move, each chunk repacked, and the growth at the end, is
 all-or-nothing across a power cut. If `add` is interrupted, `mixraid rebalance` with every file
 (the new one too) carries on.
 
+### 7. Take a drive out
+
+Stop the device, then name the drive by its number in `status`:
+
+    $ mixraid remove 2 d?.img
+    mixraid: the other drives have too little room for what drive 2 holds.
+    Without it the device can be 17154703360 bytes (15.98 GiB) at most; ...
+
+A pool is made full, so the others seldom have room at first. Make the
+filesystem smaller, then the device, then try again:
+
+    # resize2fs /dev/ublkb0 15G      # ext4, while served; xfs cannot shrink
+    # mixraid stop 0
+    $ mixraid shrink 17154703360 d?.img
+    $ mixraid remove 2 d?.img
+    drive 2 is out of the pool; its file is no longer part of it
+
+`shrink` forgets what is stored past the new end of the device, so the
+filesystem has to be made smaller first, to that size or less.
+
+What the drive held goes to the others: a slab at a time where a drive
+has a free one and no slab of the same chunk, else by repacking the
+chunk's data into a narrower chunk on the drives that stay. The log's
+slabs move too. Free space left at the end is made chunks of.
+
+A drive that is `Missing` can be taken out the same way, in place of
+replacing it: what it held is worked out from the others, and the pool
+has its full parity again on fewer drives.
+
+Every step is all-or-nothing across a power cut; the same command
+carries on. A pool that has had a drive taken out cannot be opened by a
+mixraid from before this.
+
 ## Commands
 
     mixraid plan    [--parity 1|2] [--max-width N] [--log SIZE] DRIVE_SIZE...
@@ -202,7 +235,6 @@ ublk server is Linux-only.
 
 ## Not there yet
 
-- Removing a drive.
 - Scrub, replace and add while the pool is served.
 - Requests are served one at a time, though each uses the drives at once.
 
