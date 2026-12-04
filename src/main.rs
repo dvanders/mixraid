@@ -223,7 +223,7 @@ fn add(args: &[String]) -> Result<(), String> {
 fn rebalance(a: &mut Array<FileDev>) -> Result<(), String> {
     use std::io::Write;
     let before = a.size();
-    let (moves, chunks) = a
+    let (moves, widened, chunks) = a
         .rebalance(|n| {
             eprint!("\rmoved {n} slabs");
             let _ = std::io::stderr().flush();
@@ -232,7 +232,7 @@ fn rebalance(a: &mut Array<FileDev>) -> Result<(), String> {
     if moves > 0 {
         eprintln!();
     }
-    println!("{moves} slabs moved, {chunks} chunks made");
+    println!("{moves} slabs moved, {widened} wider chunks filled from narrow ones, {chunks} chunks made");
     describe(a);
     if a.size() > before {
         println!("grown by {}; grow the filesystem once the pool is served", size::show(a.size() - before));
@@ -280,7 +280,7 @@ fn plan(args: &[String]) -> Result<(), String> {
 
     // width -> (chunks, data bytes)
     let mut bands: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
-    for c in pool.chunks.iter().filter(|c| c.kind != ChunkKind::Log) {
+    for c in pool.chunks.iter().filter(|c| matches!(c.kind, ChunkKind::Parity { .. })) {
         let b = bands.entry(c.width()).or_default();
         b.0 += 1;
         b.1 += c.data_bytes();

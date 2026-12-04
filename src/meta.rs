@@ -19,7 +19,10 @@ const MAGIC_MAP: u64 = 0x3150_414d_5258_494d; // "MIXRMAP1"
 /// Format features a pool may use that an older mixraid must not
 /// touch. They are bits in every superblock and map header; a pool
 /// with a bit this build does not know is refused, unharmed. None yet.
-pub const KNOWN_INCOMPAT: u64 = 0;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_TABLE;
+/// The pool map carries a table of the block device's pieces, and may
+/// have chunks that were given up.
+pub const INCOMPAT_TABLE: u64 = 1;
 /// The features this build gives the pools it writes.
 const INCOMPAT: u64 = 0;
 
@@ -127,11 +130,23 @@ pub fn encode_map(pool: &Pool) -> Vec<u8> {
         body.push(match c.kind {
             ChunkKind::Log => 0,
             ChunkKind::Parity { parity } => parity,
+            ChunkKind::Free => 255,
         });
         body.extend((c.members.len() as u16).to_le_bytes());
         for m in &c.members {
             body.extend(m.drive.to_le_bytes());
             body.extend(m.slab.to_le_bytes());
+        }
+    }
+    // A pool that was never repacked is written as it always was, for
+    // older versions to read.
+    let mut incompat = INCOMPAT;
+    if !pool.is_plain() {
+        incompat |= INCOMPAT_TABLE;
+        body.extend((pool.table.len() as u32).to_le_bytes());
+        for &(chunk, piece) in &pool.table {
+            body.extend(chunk.to_le_bytes());
+            body.extend(piece.to_le_bytes());
         }
     }
     let len = body.len();
@@ -143,7 +158,7 @@ pub fn encode_map(pool: &Pool) -> Vec<u8> {
     out[16..24].copy_from_slice(&pool.generation.to_le_bytes());
     out[24..28].copy_from_slice(&(len as u32).to_le_bytes());
     out[28..32].copy_from_slice(&crc32c(&body).to_le_bytes());
-    out[32..40].copy_from_slice(&INCOMPAT.to_le_bytes());
+    out[32..40].copy_from_slice(&incompat.to_le_bytes());
     seal(&mut out);
     out.extend(body);
     assert!(out.len() as u64 <= MAP_AREA_BYTES, "the pool map has outgrown its area");
@@ -157,6 +172,7 @@ pub struct MapHeader {
     pub generation: u64,
     len: u32,
     crc: u32,
+    incompat: u64,
 }
 
 impl MapHeader {
@@ -165,7 +181,13 @@ impl MapHeader {
         if !sealed(b) || r.u64()? != MAGIC_MAP {
             return None;
         }
-        let h = MapHeader { pool: r.u64()?, generation: r.u64()?, len: r.u32()?, crc: r.u32()? };
+        let h = MapHeader {
+            pool: r.u64()?,
+            generation: r.u64()?,
+            len: r.u32()?,
+            crc: r.u32()?,
+            incompat: r.u64()?,
+        };
         (h.body_bytes() as u64 + BLOCK <= MAP_AREA_BYTES).then_some(h)
     }
 
@@ -191,6 +213,7 @@ impl MapHeader {
             let kind = match r.u8()? {
                 0 => ChunkKind::Log,
                 parity @ 1..=2 => ChunkKind::Parity { parity },
+                255 => ChunkKind::Free,
                 _ => return None,
             };
             let mut members = Vec::new();
@@ -199,7 +222,16 @@ impl MapHeader {
             }
             chunks.push((kind, members));
         }
-        Pool::from_parts(policy, self.pool, self.generation, drives, chunks).ok()
+        let table = if self.incompat & INCOMPAT_TABLE != 0 {
+            let mut table = Vec::new();
+            for _ in 0..r.u32()? {
+                table.push((r.u32()?, r.u16()?));
+            }
+            Some(table)
+        } else {
+            None
+        };
+        Pool::from_parts(policy, self.pool, self.generation, drives, chunks, table).ok()
     }
 }
 
@@ -265,6 +297,38 @@ mod tests {
             assert_eq!((a.uuid, a.bytes, a.state), (b.uuid, b.bytes, b.state));
             assert_eq!(a.free_slabs(), b.free_slabs());
         }
+    }
+
+    #[test]
+    fn a_repacked_pool_round_trips_and_is_marked() {
+        let plain = pool();
+        let bytes = encode_map(&plain);
+        assert_eq!(bytes[32..40], 0u64.to_le_bytes(), "a plain pool is written as it always was");
+        let back = MapHeader::parse(&bytes[..B]).unwrap().decode(&bytes[B..]).unwrap();
+        assert_eq!(back.table, plain.table);
+        assert!(back.is_plain());
+
+        // The last data chunk given up, and the first two pieces
+        // changed over.
+        let mut pool = plain.clone();
+        let last = pool.chunks.last().unwrap().id;
+        pool.table.retain(|e| e.0 != last);
+        pool.free_chunk(last).unwrap();
+        pool.table.swap(0, 1);
+        let bytes = encode_map(&pool);
+        assert_eq!(bytes[32..40], INCOMPAT_TABLE.to_le_bytes());
+        assert!(!too_new(&bytes[..B]));
+        let back = MapHeader::parse(&bytes[..B]).unwrap().decode(&bytes[B..]).unwrap();
+        assert_eq!(back.table, pool.table);
+        assert_eq!(back.chunks[last as usize].kind, ChunkKind::Free);
+        assert_eq!(back.data_bytes(), pool.data_bytes());
+        for (a, b) in back.drives.iter().zip(&pool.drives) {
+            assert_eq!(a.free_slabs(), b.free_slabs());
+        }
+        // A table that names a piece twice is not believed.
+        pool.table[0] = pool.table[2];
+        let bytes = encode_map(&pool);
+        assert!(MapHeader::parse(&bytes[..B]).unwrap().decode(&bytes[B..]).is_none());
     }
 
     #[test]

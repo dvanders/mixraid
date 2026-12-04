@@ -25,6 +25,9 @@ pub enum ChunkKind {
     Parity { parity: u8 },
     /// The write-ahead log: every member holds the same bytes.
     Log,
+    /// A chunk that was given up: no members, and its id to be used
+    /// again.
+    Free,
 }
 
 #[derive(Clone, Debug)]
@@ -45,8 +48,14 @@ impl Chunk {
             ChunkKind::Parity { parity } => {
                 (self.width() - parity as usize) as u64 * layout::slab_payload()
             }
-            ChunkKind::Log => 0,
+            ChunkKind::Log | ChunkKind::Free => 0,
         }
+    }
+
+    /// Pieces of the block device this chunk can hold, each the
+    /// payload of one slab.
+    pub fn pieces(&self) -> u16 {
+        (self.data_bytes() / layout::slab_payload()) as u16
     }
 }
 
@@ -141,6 +150,10 @@ pub struct Pool {
     pub policy: Policy,
     pub drives: Vec<Drive>,
     pub chunks: Vec<Chunk>,
+    /// The block device's address space, a slab's payload at a time:
+    /// the chunk that holds each piece, and which of the chunk's
+    /// pieces it is. A new pool's is its data chunks' pieces in order.
+    pub table: Vec<(ChunkId, u16)>,
 }
 
 impl Pool {
@@ -165,7 +178,7 @@ impl Pool {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(Pool { id: 0, generation: 0, policy, drives, chunks: Vec::new() })
+        Ok(Pool { id: 0, generation: 0, policy, drives, chunks: Vec::new(), table: Vec::new() })
     }
 
     /// Gives the pool its identity, and its drives theirs.
@@ -185,6 +198,7 @@ impl Pool {
         generation: u64,
         drives: Vec<(u64, u64, DriveState)>,
         chunks: Vec<(ChunkKind, Vec<SlabRef>)>,
+        table: Option<Vec<(ChunkId, u16)>>,
     ) -> Result<Pool, String> {
         let sizes: Vec<u64> = drives.iter().map(|d| d.1).collect();
         let mut pool = Pool::new(policy, &sizes)?;
@@ -212,6 +226,7 @@ impl Pool {
                 ChunkKind::Parity { parity } => {
                     parity == policy.parity && members.len() > parity as usize
                 }
+                ChunkKind::Free => members.is_empty(),
             };
             if !fits {
                 return Err("a chunk has the wrong shape".into());
@@ -221,7 +236,62 @@ impl Pool {
         for (d, used) in pool.drives.iter_mut().zip(&used) {
             d.free.retain(|&s| !used[s as usize]);
         }
+        pool.table = match table {
+            None => pool.plain_table(),
+            Some(table) => {
+                let mut seen = std::collections::HashSet::new();
+                for &(id, piece) in &table {
+                    let c = pool.chunks.get(id as usize).ok_or("the table names a chunk that does not exist")?;
+                    if piece >= c.pieces() || !seen.insert((id, piece)) {
+                        return Err("the table names a piece that does not exist, or one twice".into());
+                    }
+                }
+                table
+            }
+        };
         Ok(pool)
+    }
+
+    /// The table of a pool that has never been repacked: every piece
+    /// of every data chunk, in order.
+    pub fn plain_table(&self) -> Vec<(ChunkId, u16)> {
+        self.chunks.iter().flat_map(|c| (0..c.pieces()).map(|p| (c.id, p))).collect()
+    }
+
+    /// Whether the pool is as one that has never been repacked, which
+    /// older versions of the map can describe.
+    pub fn is_plain(&self) -> bool {
+        self.chunks.iter().all(|c| c.kind != ChunkKind::Free) && self.table == self.plain_table()
+    }
+
+    /// Pieces of `chunk` that the table uses.
+    pub fn pieces_used(&self, chunk: ChunkId) -> usize {
+        self.table.iter().filter(|e| e.0 == chunk).count()
+    }
+
+    fn release(&mut self, m: SlabRef) {
+        let free = &mut self.drives[m.drive as usize].free;
+        // Highest first.
+        let at = free.partition_point(|&s| s > m.slab);
+        free.insert(at, m.slab);
+    }
+
+    /// Gives up a data chunk that the table no longer uses: its slabs
+    /// are free again.
+    pub fn free_chunk(&mut self, chunk: ChunkId) -> Result<(), String> {
+        let c = self.chunks.get(chunk as usize).ok_or("no such chunk")?;
+        if !matches!(c.kind, ChunkKind::Parity { .. }) {
+            return Err(format!("chunk {chunk} is not a data chunk"));
+        }
+        if self.pieces_used(chunk) > 0 {
+            return Err(format!("chunk {chunk} is in use"));
+        }
+        let c = &mut self.chunks[chunk as usize];
+        c.kind = ChunkKind::Free;
+        for m in std::mem::take(&mut c.members) {
+            self.release(m);
+        }
+        Ok(())
     }
 
     /// Takes one slab from each of the `want` whole drives with the most
@@ -246,13 +316,30 @@ impl Pool {
                 SlabRef { drive: d.id, slab: d.free.pop().expect("filtered on free") }
             })
             .collect();
-        let id = self.chunks.len() as ChunkId;
-        self.chunks.push(Chunk { id, kind, members });
+        // An id that was given up, before a new one.
+        match self.chunks.iter().position(|c| c.kind == ChunkKind::Free) {
+            Some(i) => {
+                self.chunks[i] = Chunk { id: i as ChunkId, kind, members };
+                Some(i as ChunkId)
+            }
+            None => {
+                let id = self.chunks.len() as ChunkId;
+                self.chunks.push(Chunk { id, kind, members });
+                Some(id)
+            }
+        }
+    }
+
+    /// One more data chunk at the end of the block device, or `None`
+    /// when too few drives have space.
+    pub fn alloc_chunk(&mut self) -> Option<ChunkId> {
+        let id = self.alloc_spare()?;
+        self.table.extend((0..self.chunks[id as usize].pieces()).map(|p| (id, p)));
         Some(id)
     }
 
-    /// One more data chunk, or `None` when too few drives have space.
-    pub fn alloc_chunk(&mut self) -> Option<ChunkId> {
+    /// A data chunk that is not yet part of the block device.
+    pub fn alloc_spare(&mut self) -> Option<ChunkId> {
         let p = self.policy;
         self.take(p.min_width(), p.max_width, ChunkKind::Parity { parity: p.parity })
     }
@@ -294,10 +381,7 @@ impl Pool {
         let new = self.move_target(chunk, member, to)?;
         self.drives[to as usize].free.pop();
         let old = std::mem::replace(&mut self.chunks[chunk as usize].members[member], new);
-        let free = &mut self.drives[old.drive as usize].free;
-        // Highest first.
-        let at = free.partition_point(|&s| s > old.slab);
-        free.insert(at, old.slab);
+        self.release(old);
         Ok((old, new))
     }
 
@@ -339,7 +423,7 @@ impl Pool {
                 // Later chunks first: narrower, and further from where
                 // a filesystem starts to fill.
                 for c in self.chunks.iter().rev() {
-                    if c.kind == ChunkKind::Log || c.members.iter().any(|m| m.drive == to.id) {
+                    if !matches!(c.kind, ChunkKind::Parity { .. }) || c.members.iter().any(|m| m.drive == to.id) {
                         continue;
                     }
                     if let Some(member) = c.members.iter().position(|m| m.drive == from.id) {
@@ -351,13 +435,47 @@ impl Pool {
         None
     }
 
+    /// The next step of repacking narrow chunks into wide ones: a new
+    /// chunk, wider than the narrowest in use and not yet part of the
+    /// block device, and the entries of the table whose pieces it
+    /// should take over, in the order of its own pieces. A chunk
+    /// already partly emptied goes first, then the narrowest. `None`,
+    /// and nothing taken, when no wider chunk can be made.
+    pub fn widen_step(&mut self) -> Option<(ChunkId, Vec<usize>)> {
+        let width = |p: &Pool, id: ChunkId| p.chunks[id as usize].width();
+        let narrowest = self.table.iter().map(|e| width(self, e.0)).min()?;
+        let new = self.alloc_spare()?;
+        let w = width(self, new);
+        if w <= narrowest {
+            self.free_chunk(new).expect("a spare is in no table");
+            return None;
+        }
+        let mut from: Vec<usize> =
+            (0..self.table.len()).filter(|&i| width(self, self.table[i].0) < w).collect();
+        from.sort_by_key(|&i| {
+            let (id, piece) = self.table[i];
+            let c = &self.chunks[id as usize];
+            let whole = self.pieces_used(id) == c.pieces() as usize;
+            (whole, c.width(), std::cmp::Reverse(id), piece)
+        });
+        from.truncate(self.chunks[new as usize].pieces() as usize);
+        Some((new, from))
+    }
+
+    /// Pieces of data chunks that the table does not use.
+    pub fn spare_pieces(&self) -> Vec<(ChunkId, u16)> {
+        let used: std::collections::HashSet<_> = self.table.iter().copied().collect();
+        let all = self.chunks.iter().flat_map(|c| (0..c.pieces()).map(|p| (c.id, p)));
+        all.filter(|e| !used.contains(e)).collect()
+    }
+
     /// Allocates data chunks until no more fit.
     pub fn fill(&mut self) {
         while self.alloc_chunk().is_some() {}
     }
 
     pub fn data_bytes(&self) -> u64 {
-        self.chunks.iter().map(Chunk::data_bytes).sum()
+        self.table.len() as u64 * layout::slab_payload()
     }
 
     pub fn raw_bytes(&self) -> u64 {
@@ -409,6 +527,7 @@ mod tests {
                     assert!(c.width() <= p.policy.max_width);
                 }
                 ChunkKind::Log => assert_eq!(c.width(), LOG_COPIES),
+                ChunkKind::Free => assert_eq!(c.width(), 0),
             }
         }
         let total: u64 = p.drives.iter().map(|d| d.slabs() as u64).sum();

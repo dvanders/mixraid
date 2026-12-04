@@ -28,7 +28,7 @@ impl Shape {
             ChunkKind::Parity { parity } => {
                 Some(Shape { width: c.width(), parity: parity as usize })
             }
-            ChunkKind::Log => None,
+            ChunkKind::Log | ChunkKind::Free => None,
         }
     }
 
@@ -86,25 +86,29 @@ pub fn csum_place(holder: SlabRef, copy: usize, stripe: u64) -> (u64, std::ops::
     (off, at..at + BLOCKS_PER_UNIT * CSUM as usize)
 }
 
-/// The block device's address space: the data chunks' payload, end to
-/// end in chunk order.
+/// The block device's address space: the pieces of the pool's table,
+/// end to end, neighbours in device and chunk joined into extents.
 #[derive(Clone, Debug, Default)]
 pub struct AddrMap {
-    /// End address of each data chunk, ascending.
+    /// End address of each extent, ascending.
     ends: Vec<u64>,
-    ids: Vec<ChunkId>,
+    /// Its chunk, and where in the chunk it starts.
+    at: Vec<(ChunkId, u64)>,
 }
 
 impl AddrMap {
     pub fn new(pool: &Pool) -> AddrMap {
         let mut map = AddrMap::default();
-        let mut end = 0;
-        for c in &pool.chunks {
-            if Shape::of(c).is_some() {
-                end += c.data_bytes();
-                map.ends.push(end);
-                map.ids.push(c.id);
+        let mut last: Option<(ChunkId, u16)> = None;
+        for &(id, piece) in &pool.table {
+            match (last, map.ends.last_mut()) {
+                (Some((c, p)), Some(end)) if c == id && p + 1 == piece => *end += slab_payload(),
+                _ => {
+                    map.ends.push(map.size() + slab_payload());
+                    map.at.push((id, piece as u64 * slab_payload()));
+                }
             }
+            last = Some((id, piece));
         }
         map
     }
@@ -113,14 +117,19 @@ impl AddrMap {
         self.ends.last().copied().unwrap_or(0)
     }
 
-    /// The chunk holding address `off`, and the offset within it.
-    pub fn locate(&self, off: u64) -> Option<(ChunkId, u64)> {
+    /// The chunk holding address `off`, the offset within it, and how
+    /// many bytes from there on are neighbours in the chunk too.
+    pub fn locate(&self, off: u64) -> Option<(ChunkId, u64, u64)> {
         let i = self.ends.partition_point(|&e| e <= off);
         let start = if i == 0 { 0 } else { self.ends[i - 1] };
-        self.ids.get(i).map(|&id| (id, off - start))
+        self.at.get(i).map(|&(id, at)| (id, at + off - start, self.ends[i] - off))
     }
 
-    /// Start address of the `n`th data chunk.
+    /// How many extents there are.
+    pub fn extents(&self) -> usize {
+        self.ends.len()
+    }
+
     pub fn start_of(&self, n: usize) -> u64 {
         if n == 0 {
             0
@@ -201,9 +210,9 @@ mod tests {
         assert_eq!(map.size(), pool.data_bytes());
         let mut off = 0;
         for c in pool.chunks.iter().filter(|c| Shape::of(c).is_some()) {
-            assert_eq!(map.locate(off), Some((c.id, 0)));
+            assert_eq!(map.locate(off), Some((c.id, 0, c.data_bytes())));
             off += c.data_bytes();
-            assert_eq!(map.locate(off - 1), Some((c.id, c.data_bytes() - 1)));
+            assert_eq!(map.locate(off - 1), Some((c.id, c.data_bytes() - 1, 1)));
         }
         assert_eq!(map.locate(off), None);
     }

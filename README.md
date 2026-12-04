@@ -134,27 +134,35 @@ Stop the device, then give `add` the new file and the pool's files:
     $ mixraid add new.img d?.img
     new.img is drive 5
     moved 8 slabs
-    8 slabs moved, 2 chunks made
+    8 slabs moved, 7 wider chunks filled from narrow ones, 2 chunks made
     ...
     grown by 7.98 GiB; grow the filesystem once the pool is served
 
 A full pool has no free space next to the new drive's, and a chunk
 needs free slabs on several drives. So `add` first moves slabs from the
-old drives onto the new one until free space is even, then makes chunks
-of what is free. They go at the end of the device, which is that much
-larger the next time it is served. The filesystem does not grow by
-itself:
+old drives onto the new one until free space is even. Then, while a
+chunk can be made that is wider than the narrowest in use, it is made,
+filled with the data of narrow chunks, and takes their place; the
+narrow chunks' slabs are free again. Last, chunks are made of what is
+free. They go at the end of the device, which is that much larger the
+next time it is served. The filesystem does not grow by itself:
 
     # mixraid serve d?.img new.img &
     # resize2fs /dev/ublkb0          # ext4; xfs_growfs or btrfs
                                      # filesystem resize for the others
 
-Existing chunks keep their width, so a new drive adds somewhat less
-than its size: in a pool of five equal drives a sixth adds two thirds
-of a drive, not a whole one. Widening the old chunks is not there yet.
+With the old chunks repacked, a new drive adds about its own size: a
+sixth drive in a pool of five equal ones adds a whole drive, where
+chunks left five wide would have let it add two thirds of one. A wide
+chunk needs a free slab on every drive it spans to begin with, so a
+pool of a few slabs per drive may not have the room to repack.
 
-Each slab move, and the growth at the end, is all-or-nothing across a
-power cut. If `add` is interrupted, `mixraid rebalance` with every file
+The data of an address is in another chunk afterwards, which the pool
+map records in a table. A pool that has been repacked cannot be opened
+by a mixraid from before the table; one that never was still can.
+
+Each slab move, each chunk repacked, and the growth at the end, is
+all-or-nothing across a power cut. If `add` is interrupted, `mixraid rebalance` with every file
 (the new one too) carries on.
 
 ## Commands
@@ -194,7 +202,7 @@ ublk server is Linux-only.
 
 ## Not there yet
 
-- Removing a drive, and widening old chunks after one is added.
+- Removing a drive.
 - Scrub, replace and add while the pool is served.
 - Requests are served one at a time, though each uses the drives at once.
 

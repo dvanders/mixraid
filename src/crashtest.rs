@@ -463,7 +463,7 @@ fn power_cut_while_a_drive_is_added() {
         // Asked again, it finishes.
         a.rebalance(|_| ()).unwrap();
         assert!(a.size() > size, "{what}");
-        assert_eq!(a.rebalance(|_| ()), Ok((0, 0)), "{what}");
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0, 0)), "{what}");
         verify(&mut a, &base, &what);
         clean(&mut a, &what);
         // The new space takes writes, and two drives may go.
@@ -485,5 +485,88 @@ fn power_cut_while_a_drive_is_added() {
             return;
         }
         cut += 7;
+    }
+}
+
+#[test]
+fn power_cut_while_chunks_are_widened() {
+    // The workload on five drives of six slabs, a sixth drive taken
+    // in and free space levelled; then the chunks of width five are
+    // repacked into chunks of width six, with the power cut at every
+    // third operation of that.
+    let sizes = vec![6 * SLAB + RESERVED_HEAD + RESERVED_TAIL; 5];
+    let mut pool = Pool::new(Policy::default(), &sizes).unwrap().with_id(0xC0FFEE);
+    pool.alloc_log(1).unwrap();
+    pool.fill();
+    let base = run_on(pool, 13, None, &[]);
+    let size = reopen(&base, &[]).size();
+    let mut levelled: Devs = base.devs.iter().map(|d| Arc::new(d.fork())).collect();
+    {
+        let mut a = Array::assemble(levelled.clone()).unwrap();
+        let new = Arc::new(MemDev::volatile(sizes[0], Fuse::new()));
+        a.add(new.clone()).unwrap();
+        levelled.push(new);
+        while let Some((chunk, member, to)) = a.pool().level_move() {
+            a.move_slab(chunk, member, to).unwrap();
+        }
+        a.flush().unwrap();
+    }
+    for d in &levelled {
+        d.flush().unwrap();
+    }
+    let mut cut = 1;
+    let (mut before, mut partly, mut done) = (0, 0, 0);
+    loop {
+        let fuse = Fuse::new();
+        let devs: Devs = levelled.iter().map(|d| Arc::new(d.fork_on(fuse.clone()))).collect();
+        let mut a = Array::assemble(devs.clone()).unwrap();
+        assert!(a.pool().is_plain());
+        fuse.arm(cut);
+        let widened = a.widen();
+        drop(a);
+        let lost_power = fuse.tripped();
+        fuse.disarm();
+        if lost_power {
+            for (i, d) in devs.iter().enumerate() {
+                d.crash(cut as u64 * 227 + i as u64);
+            }
+        }
+
+        let what = format!("widen cut at {cut}");
+        let mut a = Array::assemble(devs.clone()).expect("the array opens after a power cut");
+        assert_eq!(a.size(), size, "{what}: widening changes no address");
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        let states: Vec<_> = a.pool().drives.iter().map(|d| d.state).collect();
+        assert!(states.iter().all(|&s| s == DriveState::Ok), "{what}: a drive was given up: {states:?}");
+        // No chunk is left that is neither in use nor free.
+        for c in &a.pool().chunks {
+            assert!(c.pieces() == 0 || a.pool().pieces_used(c.id) > 0, "{what}: chunk {} is in limbo", c.id);
+        }
+        let wide = a.pool().table.iter().filter(|e| a.pool().chunks[e.0 as usize].width() == 6).count();
+        match wide {
+            0 => before += 1,
+            n if n < a.pool().table.len() / 2 => partly += 1,
+            _ => done += 1,
+        }
+        // Asked again, it finishes, and the room gained is used.
+        a.rebalance(|_| ()).unwrap();
+        assert!(a.size() > size, "{what}");
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0, 0)), "{what}");
+        verify(&mut a, &base, &what);
+        clean(&mut a, &what);
+        let (x, y) = ((cut % 6) as DriveId, ((cut / 6 + 1 + cut) % 6) as DriveId);
+        a.fail_drive(x);
+        a.fail_drive(y);
+        verify(&mut a, &base, &format!("{what}, then drives {x} and {y} lost"));
+        if !lost_power {
+            assert!(widened.unwrap() > 1);
+            eprintln!(
+                "widen: {cut} cut points, every third tried; none repacked {before}, some {partly}, most {done}"
+            );
+            assert!(before > 0 && partly > 0 && done > 0);
+            return;
+        }
+        cut += 3;
     }
 }

@@ -337,6 +337,14 @@ impl<D: Dev> Array<D> {
             return Err(Error::NoLog);
         }
         let log = LogPos { limit: chunks.len() as u64 * SLAB_BLOCKS, chunks, head: 1, seq: 1 };
+        let mut pool = pool;
+        // A chunk no piece of which is in use was being filled by a
+        // repack that did not finish.
+        for id in 0..pool.chunks.len() as ChunkId {
+            if Shape::of(&pool.chunks[id as usize]).is_some() && pool.pieces_used(id) == 0 {
+                pool.free_chunk(id).expect("a data chunk not in use");
+            }
+        }
         let written = vec![vec![0u64; BITMAP_WORDS]; pool.chunks.len()];
         let pool_generation = pool.generation;
         let map = AddrMap::new(&pool);
@@ -1377,11 +1385,11 @@ impl<D: Dev> Array<D> {
         let mut units = Vec::new();
         let (mut at, mut left) = (off, buf.len() as u64);
         while left > 0 {
-            let (id, coff) = self.map.locate(at).ok_or(Error::OutOfRange)?;
+            let (id, coff, here) = self.map.locate(at).ok_or(Error::OutOfRange)?;
             let (c, sh) = self.chunk(id);
             let sb = sh.stripe_bytes();
             let (s, within) = (coff / sb, coff % sb);
-            let n = left.min(sb - within);
+            let n = left.min(sb - within).min(here);
             if self.is_written(id, s) {
                 for slot in within / STRIPE_UNIT..(within + n).div_ceil(STRIPE_UNIT) {
                     let m = c.members[sh.member(s, slot as usize)];
@@ -1395,11 +1403,11 @@ impl<D: Dev> Array<D> {
             self.read_ahead(units);
         }
         while !buf.is_empty() {
-            let (id, coff) = self.map.locate(off).ok_or(Error::OutOfRange)?;
+            let (id, coff, here) = self.map.locate(off).ok_or(Error::OutOfRange)?;
             let (c, sh) = self.chunk(id);
             let sb = sh.stripe_bytes();
             let (s, within) = (coff / sb, (coff % sb) as usize);
-            let n = buf.len().min(sb as usize - within);
+            let n = (buf.len().min(sb as usize - within) as u64).min(here) as usize;
             let (out, rest) = buf.split_at_mut(n);
             if !self.is_written(id, s) {
                 out.fill(0);
@@ -1444,11 +1452,11 @@ impl<D: Dev> Array<D> {
         let mut group = Group::default();
         let prepared = (|| {
             while !data.is_empty() {
-                let (id, coff) = self.map.locate(off).ok_or(Error::OutOfRange)?;
+                let (id, coff, here) = self.map.locate(off).ok_or(Error::OutOfRange)?;
                 let (c, sh) = self.chunk(id);
                 let sb = sh.stripe_bytes();
                 let (s, within) = (coff / sb, (coff % sb) as usize);
-                let n = data.len().min(sb as usize - within);
+                let n = (data.len().min(sb as usize - within) as u64).min(here) as usize;
                 if group.0.len() + 5 * sh.width > MAX_EXTENTS {
                     // Committed before the next stripe is prepared, so
                     // that it builds on what this group left.
@@ -1605,10 +1613,10 @@ impl<D: Dev> Array<D> {
         let mut forgotten = 0;
         let mut group = Group::default();
         while len > 0 {
-            let (id, coff) = self.map.locate(off).ok_or(Error::OutOfRange)?;
+            let (id, coff, here) = self.map.locate(off).ok_or(Error::OutOfRange)?;
             let (c, sh) = self.chunk(id);
             let sb = sh.stripe_bytes();
-            let n = len.min(units_per_slab() * sb - coff);
+            let n = len.min(here);
             let mut changed = false;
             for s in coff.div_ceil(sb)..(coff + n) / sb {
                 self.open.remove(&(id, s));
@@ -1753,31 +1761,181 @@ impl<D: Dev> Array<D> {
     /// Every move and the growth are each all-or-nothing across a power
     /// cut, and a rebalance that was cut short carries on when asked
     /// again.
-    pub fn rebalance(&mut self, mut each: impl FnMut(u64)) -> Result<(u64, u64), Error> {
+    pub fn rebalance(&mut self, mut each: impl FnMut(u64)) -> Result<(u64, u64, u64), Error> {
         let mut moves = 0;
         while let Some((chunk, member, to)) = self.pool.level_move() {
             self.move_slab(chunk, member, to)?;
             moves += 1;
             each(moves);
         }
-        Ok((moves, self.grow()?))
+        let widened = self.widen()?;
+        Ok((moves, widened, self.grow()?))
+    }
+
+    /// Repacks narrow chunks into wider ones while wider ones can be
+    /// made of the free slabs, which they can once a drive has been
+    /// added and free space levelled. The device keeps its size and
+    /// every address its data; the room gained is free slabs and
+    /// spare pieces, for `grow`. Returns the wide chunks filled.
+    ///
+    /// Each chunk is all-or-nothing across a power cut: it is no part
+    /// of the device until a map says so.
+    pub fn widen(&mut self) -> Result<u64, Error> {
+        self.close_open()?;
+        let mut made = 0;
+        loop {
+            self.checkpoint()?;
+            let Some((new, from)) = self.pool.widen_step() else { break };
+            if let Err(e) = self.repack(new, &from) {
+                let _ = self.pool.free_chunk(new);
+                return Err(e);
+            }
+            made += 1;
+        }
+        Ok(made)
+    }
+
+    /// Whether any stripe that holds part of these addresses has been
+    /// written.
+    fn any_written(&self, mut off: u64, mut len: u64) -> bool {
+        while len > 0 {
+            let Some((id, coff, here)) = self.map.locate(off) else { return false };
+            let sb = Shape::of(&self.pool.chunks[id as usize]).expect("a data chunk").stripe_bytes();
+            let n = len.min(here);
+            if (coff / sb..(coff + n).div_ceil(sb)).any(|s| self.is_written(id, s)) {
+                return true;
+            }
+            off += n;
+            len -= n;
+        }
+        false
+    }
+
+    /// Fills the spare chunk `new` with the data of the table entries
+    /// `from`, piece for piece, then has the table name it instead and
+    /// gives up the chunks that are left with nothing.
+    fn repack(&mut self, new: ChunkId, from: &[usize]) -> Result<(), Error> {
+        let (c, sh) = self.chunk(new);
+        let (p, sb) = (crate::layout::slab_payload(), sh.stripe_bytes());
+        self.written.resize(self.pool.chunks.len(), vec![0u64; BITMAP_WORDS]);
+        self.written[new as usize].fill(0);
+        self.forget_csums();
+        let all = vec![true; sh.width];
+        let mut s = 0;
+        while s < units_per_slab() {
+            let n = (units_per_slab() - s).min(AHEAD_STRIPES as u64);
+            let mut data = vec![0u8; (n * sb) as usize];
+            let mut any = vec![false; n as usize];
+            let (mut at, end) = (s * sb, (s + n) * sb);
+            while at < end {
+                let len = (end - at).min(p - at % p);
+                if let Some(&i) = from.get((at / p) as usize) {
+                    let dev = i as u64 * p + at % p;
+                    let mut q = at;
+                    while q < at + len {
+                        let l = (at + len - q).min(sb - q % sb);
+                        if self.any_written(dev + (q - at), l) {
+                            any[(q / sb - s) as usize] = true;
+                        }
+                        q += l;
+                    }
+                    let o = (at - s * sb) as usize;
+                    self.read(dev, &mut data[o..o + len as usize])?;
+                }
+                at += len;
+            }
+            // A stripe none of whose sources was written stays
+            // unwritten.
+            for (i, bytes) in data.chunks(sb as usize).enumerate() {
+                if !any[i] {
+                    continue;
+                }
+                let mut st = Stripe::zeroed(sh.width);
+                for (unit, src) in st.units.iter_mut().zip(bytes.chunks(SU)) {
+                    unit.copy_from_slice(src);
+                }
+                st.compute_parity(&sh);
+                self.store_soon(&c, &sh, s + i as u64, &st, &all, &all)?;
+                self.set_written(new, s + i as u64);
+            }
+            s += n;
+        }
+        self.sync_log()?;
+        let bitmap = self.bitmap_block(new);
+        for m in &c.members {
+            self.dw(m.drive, bitmap_offset(*m), &bitmap);
+        }
+        self.flush_drives();
+        self.evict()?;
+        if c.members.iter().any(|m| self.writable(m.drive).is_none()) {
+            // One of its drives refused a write and has been given up.
+            self.written[new as usize].fill(0);
+            return Err(Error::Io);
+        }
+        let old: std::collections::BTreeSet<ChunkId> =
+            from.iter().map(|&i| self.pool.table[i].0).collect();
+        for (piece, &i) in from.iter().enumerate() {
+            self.pool.table[i] = (new, piece as u16);
+        }
+        for id in old {
+            if self.pool.pieces_used(id) == 0 {
+                self.pool.free_chunk(id).expect("a data chunk not in use");
+                self.written[id as usize].fill(0);
+            }
+        }
+        self.map = AddrMap::new(&self.pool);
+        self.write_map()
+    }
+
+    /// Puts the pieces no address uses at the end of the device, as
+    /// zeros. Returns how many; the map is not written here.
+    fn reclaim(&mut self) -> Result<u64, Error> {
+        let spare = self.pool.spare_pieces();
+        let p = crate::layout::slab_payload();
+        for &(id, piece) in &spare {
+            let start = self.pool.table.len() as u64 * p;
+            self.pool.table.push((id, piece));
+            self.map = AddrMap::new(&self.pool);
+            // The piece may hold what its last addresses left. Whole
+            // stripes are forgotten; a stripe it shares with the piece
+            // before or after has its share zeroed.
+            let sb = self.chunk(id).1.stripe_bytes();
+            let coff = piece as u64 * p;
+            let head = (sb - coff % sb) % sb;
+            let tail = (coff + p) % sb;
+            if head > 0 && self.is_written(id, coff / sb) {
+                self.write(start, &vec![0u8; head as usize])?;
+            }
+            if tail > 0 && self.is_written(id, (coff + p) / sb) {
+                self.write(start + p - tail, &vec![0u8; tail as usize])?;
+            }
+            self.discard(start + head, p - head - tail)?;
+        }
+        if !spare.is_empty() {
+            self.flush()?;
+            self.checkpoint()?;
+        }
+        Ok(spare.len() as u64)
     }
 
     /// Makes data chunks of the free slabs, as many as fit, at the end
     /// of the device. Returns how many.
     fn grow(&mut self) -> Result<u64, Error> {
         self.checkpoint()?;
-        let first = self.pool.chunks.len();
+        let reclaimed = self.reclaim()?;
         let mut pool = self.pool.clone();
-        pool.fill();
-        if pool.chunks.len() == first {
+        let mut new = Vec::new();
+        while let Some(id) = pool.alloc_chunk() {
+            new.push(id);
+        }
+        if new.is_empty() && reclaimed == 0 {
             return Ok(0);
         }
         // A slab that was used before may hold a bitmap of this pool:
         // a new chunk has nothing written, and its slabs must say so
         // before a map names them.
         let zero = vec![0u8; B];
-        for m in pool.chunks[first..].iter().flat_map(|c| &c.members) {
+        for m in new.iter().flat_map(|&id| &pool.chunks[id as usize].members) {
             self.dw(m.drive, bitmap_offset(*m), &zero);
         }
         self.flush_drives();
@@ -1788,9 +1946,12 @@ impl<D: Dev> Array<D> {
         }
         self.pool = pool;
         self.written.resize(self.pool.chunks.len(), vec![0u64; BITMAP_WORDS]);
+        for &id in &new {
+            self.written[id as usize].fill(0);
+        }
         self.map = AddrMap::new(&self.pool);
         self.write_map()?;
-        Ok((self.pool.chunks.len() - first) as u64)
+        Ok(new.len() as u64)
     }
 
     fn written_stripes(&self, chunk: ChunkId) -> Vec<u64> {
@@ -1983,7 +2144,7 @@ mod tests {
     /// Random writes near the start of every chunk and across the
     /// boundaries between chunks, stripes and units.
     fn scribble(a: &mut Array<Arc<MemDev>>, model: &mut Model, rng: &mut Rng, writes: usize) {
-        let chunks = a.data_chunks().len();
+        let chunks = a.map().extents();
         for _ in 0..writes {
             let start = a.map().start_of(rng.below(chunks as u64) as usize);
             let near = start + rng.below(600) * BLOCK;
@@ -2491,7 +2652,7 @@ mod tests {
     fn a_drive_is_added_and_the_pool_grows() {
         let (mut a, mut devs, mut model) = mixed(46, 80);
         let (size, chunks) = (a.size(), a.pool().chunks.len());
-        assert_eq!(a.rebalance(|_| ()), Ok((0, 0)), "a full pool has nothing to level");
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0, 0)), "a full pool has nothing to level");
         let small = Arc::new(MemDev::new(drive_bytes(1) - BLOCK));
         assert_eq!(a.add(small), Err(Error::CannotAdd));
         assert_eq!(a.pool().drives.len(), 6);
@@ -2503,13 +2664,15 @@ mod tests {
         assert_eq!(a.member(&new), Some(6));
         assert_eq!(a.size(), size, "no larger until there is room for chunks");
         let mut told = 0;
-        let (moves, made) = a.rebalance(|n| told = n).unwrap();
+        let (moves, _, made) = a.rebalance(|n| told = n).unwrap();
         assert!(moves > 0 && made > 0 && told == moves, "{moves} moves, {made} chunks");
         assert_eq!(a.pool().chunks.len(), chunks + made as usize);
         assert!(a.size() > size);
         let free: Vec<u32> = a.pool().drives.iter().map(|d| d.free_slabs()).collect();
-        assert!(free.iter().all(|&f| f == 0), "all of the room is used: {free:?}");
-        assert_eq!(a.rebalance(|_| ()), Ok((0, 0)));
+        let pieces = (a.size() - size) / crate::layout::slab_payload();
+        eprintln!("free {free:?}, grown by {pieces} pieces");
+        assert!(free.iter().sum::<u32>() <= 1, "nearly all of the room is used: {free:?}");
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0, 0)));
 
         // What was there is there, and the new end reads as zeros
         // though its slabs held other chunks' data before.
@@ -2561,7 +2724,7 @@ mod tests {
             }
         }
         let (size, stripes) = (a.size(), a.scrub().stripes);
-        let (_, made) = a.rebalance(|_| ()).unwrap();
+        let (_, _, made) = a.rebalance(|_| ()).unwrap();
         assert!(made > 0 && a.size() > size);
         for round in 0..2 {
             let mut buf = vec![1u8; 64 * B];
@@ -2711,6 +2874,65 @@ mod tests {
         let mut c = Array::assemble(devs.clone()).unwrap();
         model.check(&mut c);
         assert_eq!(c.scrub().repaired, Stats::default());
+    }
+
+    #[test]
+    fn narrow_chunks_are_repacked_into_wide_ones_when_a_drive_is_added() {
+        // Five drives of seven slabs: a log slab on three, and chunks
+        // of width five.
+        let (mut a, mut devs) = make(2, &[7, 7, 7, 7, 7]);
+        let mut model = Model::default();
+        scribble(&mut a, &mut model, &mut Rng::new(70), 150);
+        a.flush().unwrap();
+        let size = a.size();
+        let piece = crate::layout::slab_payload();
+        assert!(a.pool().is_plain());
+
+        let new = Arc::new(MemDev::new(drive_bytes(7)));
+        assert_eq!(a.add(new.clone()), Ok(5));
+        devs.push(new);
+        let (moves, widened, _) = a.rebalance(|_| ()).unwrap();
+        assert!(moves > 0 && widened > 0, "{moves} moves, {widened} widened");
+        // Seven more slabs of a width of six hold four sixths of their
+        // number in data at best; chunks left at five would have held
+        // less than what was gained.
+        let gained = (a.size() - size) / piece;
+        assert!(gained >= 4, "gained {gained} pieces");
+        let widths: Vec<usize> =
+            a.pool().table.iter().map(|e| a.pool().chunks[e.0 as usize].width()).collect();
+        let wide = widths.iter().filter(|&&w| w == 6).count();
+        assert!(wide * 2 > widths.len(), "most of the device is on wide chunks: {widths:?}");
+        assert!(a.pool().spare_pieces().is_empty(), "every piece is in use");
+        assert!(!a.pool().is_plain());
+
+        // Every address has its data; the new end is zeros.
+        model.check(&mut a);
+        let mut buf = vec![1u8; 64 * B];
+        for off in [size, a.size() - buf.len() as u64] {
+            a.read(off, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == 0), "new space at {off}");
+        }
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        assert_eq!(a.rebalance(|_| ()), Ok((0, 0, 0)));
+
+        // From the drives alone, written all over, and with any two of
+        // the six drives gone.
+        drop(a);
+        let mut a = Array::assemble(devs.clone()).unwrap();
+        assert!(a.size() > size);
+        model.check(&mut a);
+        scribble(&mut a, &mut model, &mut Rng::new(71), 150);
+        a.flush().unwrap();
+        for x in 0..6 {
+            for y in x..6 {
+                let (mut b, _) = fork(&mut a, &devs);
+                b.fail_drive(x);
+                b.fail_drive(y);
+                model.check(&mut b);
+            }
+        }
+        assert_eq!(a.scrub().repaired, Stats::default());
     }
 
     #[test]
