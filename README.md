@@ -99,7 +99,7 @@ non-zero if a stripe could not be restored.
 
 `scrub`, `replace`, `add`, `rebalance` and `remove` work on a pool
 whether or not it is being served. If it is, the command hands the job
-to the serving process, which does it a few dozen stripes at a time and
+to the serving process, which does it eight stripes at a time and
 answers the device's requests in between; what it prints comes back to
 the command. One job runs at a time, and `mixraid cancel FILE...` has
 the running one give up at its next pause. Only `shrink` needs the

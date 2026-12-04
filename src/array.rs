@@ -186,6 +186,9 @@ const OPEN_STRIPES: usize = 64;
 const AHEAD_UNITS: usize = 1024;
 /// Stripes read ahead at a time by scrub, rebuild and slab moves.
 const AHEAD_STRIPES: usize = 64;
+/// The same while requests are being let in between batches: they
+/// wait for the batch that is under way.
+const SERVED_STRIPES: usize = 8;
 
 /// A transaction, the whole-stripe writes its intents announce, and the
 /// stripes its logged writes touch.
@@ -622,6 +625,15 @@ impl<D: Dev> Array<D> {
         self.stopping = stop;
     }
 
+    /// Stripes a long job does between pauses.
+    fn batch(&self) -> usize {
+        if self.breather.is_some() {
+            SERVED_STRIPES
+        } else {
+            AHEAD_STRIPES
+        }
+    }
+
     /// Notes that a stripe's data is changing, for a job that is
     /// copying it.
     fn touch(&mut self, chunk: ChunkId, stripe: u64) {
@@ -832,11 +844,11 @@ impl<D: Dev> Array<D> {
         let mut last = false;
         loop {
             for (i, &s) in stripes.iter().enumerate() {
-                if i % AHEAD_STRIPES == 0 {
+                if i % self.batch() == 0 {
                     if !last {
                         self.breathe()?;
                     }
-                    self.read_ahead_stripes(c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                    self.read_ahead_stripes(c, &stripes[i..stripes.len().min(i + self.batch())]);
                 }
                 if !self.is_written(c.id, s) {
                     continue;
@@ -1961,7 +1973,8 @@ impl<D: Dev> Array<D> {
         let mut stripes: Vec<u64> = (0..units_per_slab()).collect();
         let mut last = false;
         loop {
-            for batch in stripes.chunk_by(|a, b| a + 1 == *b && b % AHEAD_STRIPES as u64 != 0) {
+            let size = self.batch() as u64;
+            for batch in stripes.chunk_by(|a, b| a + 1 == *b && b % size != 0) {
                 if !last {
                     self.breathe()?;
                 }
@@ -2247,12 +2260,12 @@ impl<D: Dev> Array<D> {
             let (c, sh) = self.chunk(id);
             let stripes = self.written_stripes(id);
             for (i, &s) in stripes.iter().enumerate() {
-                if i % AHEAD_STRIPES == 0 {
+                if i % self.batch() == 0 {
                     if self.breathe().is_err() {
                         report.stopped = true;
                         break 'chunks;
                     }
-                    self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                    self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + self.batch())]);
                 }
                 if !self.is_written(id, s) {
                     // Discarded since the list was made.
@@ -2338,9 +2351,9 @@ impl<D: Dev> Array<D> {
             // Stripes written from now on reach the new drive as they
             // are written; those discarded need nothing.
             for (i, &s) in stripes.iter().enumerate() {
-                if i % AHEAD_STRIPES == 0 {
+                if i % self.batch() == 0 {
                     self.breathe()?;
-                    self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                    self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + self.batch())]);
                 }
                 if !self.is_written(id, s) {
                     continue;
