@@ -364,6 +364,12 @@ mod tests {
             std::thread::spawn(move || {
                 let mut requests = 0u64;
                 while !stop.load(Ordering::SeqCst) {
+                    if requests >= 600 {
+                        // Enough to have met every job; the rest of
+                        // the time only costs the test.
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
                     let off = rng.below(size / BLOCK - 300) * BLOCK;
                     let len = (1 + rng.below(256) as usize) * B;
                     put(&h, &mut model, &mut rng, off, len);

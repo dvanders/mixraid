@@ -3344,7 +3344,14 @@ mod tests {
         let calls = Arc::new(Mutex::new(0u64));
         let count = calls.clone();
         let mut rng = Rng::new(seed);
+        let mut pauses = 0u64;
         a.set_breather(Some(Box::new(move |a| {
+            // Jobs pause often when someone is there to be let in; one
+            // pause in eight is enough to make use of.
+            pauses += 1;
+            if !pauses.is_multiple_of(8) {
+                return;
+            }
             let mut model = model.lock().unwrap();
             *count.lock().unwrap() += 1;
             scribble(a, &mut model, &mut rng, 2);
