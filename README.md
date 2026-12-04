@@ -94,9 +94,16 @@ To stop: unmount, then
     repaired: 0 data blocks, 0 parity blocks, 0 checksums; 0 stripes with parity that did not match
 
 `scrub` reads every written stripe, verifies every block against its
-checksums and parity against data, and repairs what it can. It works on
-a pool that is **not** being served. It exits non-zero if a stripe could
-not be restored.
+checksums and parity against data, and repairs what it can. It exits
+non-zero if a stripe could not be restored.
+
+`scrub`, `replace`, `add`, `rebalance` and `remove` work on a pool
+whether or not it is being served. If it is, the command hands the job
+to the serving process, which does it a few dozen stripes at a time and
+answers the device's requests in between; what it prints comes back to
+the command. One job runs at a time, and `mixraid cancel FILE...` has
+the running one give up at its next pause. Only `shrink` needs the
+device stopped.
 
 ### 5. Lose a drive, replace it
 
@@ -105,8 +112,7 @@ A pool starts with up to two drives missing: just leave them out.
     # mixraid serve d0.img d1.img d3.img d4.img d5.img     # d2 is gone
 
 Reads rebuild the missing data from parity, and writes carry on. To get
-back to full strength, stop the device and rebuild onto a new file at
-least as big:
+back to full strength, rebuild onto a new file at least as big:
 
     $ truncate -s 12G new2.img
     $ mixraid replace 2 new2.img d0.img d1.img d3.img d4.img d5.img
@@ -128,7 +134,7 @@ parity, the drive stays and the write fails instead.
 
 ### 6. Add a drive
 
-Stop the device, then give `add` the new file and the pool's files:
+Give `add` the new file and the pool's files:
 
     $ truncate -s 12G new.img
     $ mixraid add new.img d?.img
@@ -144,10 +150,10 @@ old drives onto the new one until free space is even. Then, while a
 chunk can be made that is wider than the narrowest in use, it is made,
 filled with the data of narrow chunks, and takes their place; the
 narrow chunks' slabs are free again. Last, chunks are made of what is
-free. They go at the end of the device, which is that much larger the
-next time it is served. The filesystem does not grow by itself:
+free. They go at the end of the device. A device that is being served
+grows there and then (Linux 6.16 or later; else the next time it is
+served). The filesystem does not grow by itself:
 
-    # mixraid serve d?.img new.img &
     # resize2fs /dev/ublkb0          # ext4; xfs_growfs or btrfs
                                      # filesystem resize for the others
 
@@ -167,7 +173,7 @@ all-or-nothing across a power cut. If `add` is interrupted, `mixraid rebalance` 
 
 ### 7. Take a drive out
 
-Stop the device, then name the drive by its number in `status`:
+Name the drive by its number in `status`:
 
     $ mixraid remove 2 d?.img
     mixraid: the other drives have too little room for what drive 2 holds.
@@ -176,9 +182,11 @@ Stop the device, then name the drive by its number in `status`:
 A pool is made full, so the others seldom have room at first. Make the
 filesystem smaller, then the device, then try again:
 
-    # resize2fs /dev/ublkb0 15G      # ext4, while served; xfs cannot shrink
+    # umount /mnt; e2fsck -f /dev/ublkb0
+    # resize2fs /dev/ublkb0 15G      # ext4; xfs cannot shrink
     # mixraid stop 0
     $ mixraid shrink 17154703360 d?.img
+    # mixraid serve d?.img &         # and mount again, if it is to stay in use
     $ mixraid remove 2 d?.img
     drive 2 is out of the pool; its file is no longer part of it
 
@@ -208,6 +216,9 @@ mixraid from before this.
     mixraid replace N NEW FILE...
     mixraid add     NEW FILE...
     mixraid rebalance FILE...
+    mixraid remove  N FILE...
+    mixraid cancel  FILE...
+    mixraid shrink  SIZE FILE...
     mixraid status  FILE...
 
 ## Durability
@@ -235,8 +246,9 @@ ublk server is Linux-only.
 
 ## Not there yet
 
-- Scrub, replace and add while the pool is served.
 - Requests are served one at a time, though each uses the drives at once.
+  While a job runs they wait for its current batch of stripes.
+- Power-cut tests of jobs that run while requests come in.
 
 The design, as first drafted, is in `docs/design/index.html`. It
 predates the code and differs from it in details.

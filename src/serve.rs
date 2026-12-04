@@ -1,17 +1,19 @@
 //! The array as a Linux block device, through the kernel's ublk driver.
 //!
-//! One queue, one thread, one request at a time: every request takes the
-//! array's lock. Correct first; the core has to learn to do stripes in
-//! parallel before this can.
+//! One queue, one request at a time: each is handed to the thread that
+//! owns the array (see `ctl`), which also runs the commands other
+//! processes send while the pool is served.
 
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
 use libublk::{BufDesc, UblkFlags, UblkIORes};
 
 use crate::array::Array;
+use crate::ctl::{self, Admin, Door, Handle};
 use crate::dev::Dev;
 use crate::layout::BLOCK;
 
@@ -20,9 +22,7 @@ const MAX_IO: u32 = 1 << 20;
 /// The most one discard may cover: its length must fit the result.
 const MAX_DISCARD: u32 = 1 << 30;
 
-type Shared<D> = Arc<Mutex<Array<D>>>;
-
-fn handle<D: Dev>(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, array: &Shared<D>) -> i32 {
+fn handle(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, array: &Handle) -> i32 {
     let iod = q.get_iod(tag);
     let off = iod.start_sector << 9;
     let bytes = (iod.nr_sectors as usize) << 9;
@@ -31,10 +31,8 @@ fn handle<D: Dev>(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, ar
     if op != libublk::sys::UBLK_IO_OP_DISCARD && bytes > buf.len() {
         return -libc::EINVAL;
     }
-    let mut array = array.lock().unwrap();
-    let evicted = array.evicted;
     let done = match op {
-        libublk::sys::UBLK_IO_OP_DISCARD => array.discard(off, bytes as u64).map(|_| ()),
+        libublk::sys::UBLK_IO_OP_DISCARD => array.discard(off, bytes as u64),
         libublk::sys::UBLK_IO_OP_READ => {
             // SAFETY: the buffer belongs to this tag, which this thread
             // is serving, and `bytes` is within it.
@@ -45,16 +43,6 @@ fn handle<D: Dev>(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, ar
         libublk::sys::UBLK_IO_OP_FLUSH => array.flush(),
         _ => return -libc::EOPNOTSUPP,
     };
-    if array.evicted > evicted {
-        let gone: Vec<_> = array
-            .pool()
-            .drives
-            .iter()
-            .filter(|d| d.state == crate::alloc::DriveState::Missing)
-            .map(|d| d.id)
-            .collect();
-        eprintln!("mixraid: gave up a drive that refused a write; drives gone now: {gone:?}");
-    }
     match done {
         Ok(()) => bytes as i32,
         Err(e) => {
@@ -64,7 +52,7 @@ fn handle<D: Dev>(q: &UblkQueue, tag: u16, buf: &libublk::helpers::IoBuf<u8>, ar
     }
 }
 
-fn queue<D: Dev>(qid: u16, dev: &UblkDev, array: Shared<D>) {
+fn queue(qid: u16, dev: &UblkDev, array: Handle) {
     let bufs = Rc::new(dev.alloc_queue_io_bufs());
     let handler = {
         let bufs = bufs.clone();
@@ -83,11 +71,36 @@ fn queue<D: Dev>(qid: u16, dev: &UblkDev, array: Shared<D>) {
     }
 }
 
+/// Tells the kernel that device `id` has a new size.
+fn resize(id: i32, size: u64) {
+    if id < 0 {
+        return;
+    }
+    match UblkCtrl::new_simple(id).and_then(|ctrl| ctrl.update_size(size)) {
+        Ok(_) => eprintln!("mixraid: /dev/ublkb{id} is {size} bytes now"),
+        Err(e) => eprintln!(
+            "mixraid: /dev/ublkb{id} keeps its size until it is stopped and served again ({e})"
+        ),
+    }
+}
+
 /// Serves the array as `/dev/ublkbN` until the device is stopped
 /// (`mixraid stop N`). Prints the device path once it is there.
-pub fn serve<D: Dev + Send + 'static>(array: Array<D>) -> Result<(), String> {
+/// Commands from other processes are run through `admin`.
+pub fn serve<D: Dev + Send + 'static>(array: Array<D>, admin: Admin<D>) -> Result<(), String> {
     let size = array.size();
-    let array: Shared<D> = Arc::new(Mutex::new(array));
+    let pool = array.pool().id;
+    let (to_owner, inbox) = ctl::channel_to_owner();
+    let id = Arc::new(AtomicI32::new(-1));
+    let owner = {
+        let id = id.clone();
+        std::thread::spawn(move || {
+            ctl::own(array, inbox, admin, move |size| resize(id.load(Ordering::SeqCst), size)).1
+        })
+    };
+    let socket = ctl::listen(pool, &to_owner)
+        .inspect_err(|e| eprintln!("mixraid: no commands will be taken while serving: {e}"))
+        .ok();
     let ctrl = UblkCtrlBuilder::default()
         .name("mixraid")
         .id(-1)
@@ -111,11 +124,19 @@ pub fn serve<D: Dev + Send + 'static>(array: Array<D>) -> Result<(), String> {
         };
         Ok(())
     };
-    let last = array.clone();
-    let q_fn = move |qid, dev: &UblkDev| queue(qid, dev, array.clone());
-    let started = |ctrl: &UblkCtrl| println!("{}", ctrl.get_bdev_path());
-    ctrl.run_target(init, q_fn, started).map_err(|e| format!("ublk: {e}"))?;
-    let flushed = last.lock().unwrap().flush();
+    let door: Door = to_owner.door();
+    let q_fn = move |qid, dev: &UblkDev| queue(qid, dev, door.handle());
+    let started = move |ctrl: &UblkCtrl| {
+        id.store(ctrl.dev_info().dev_id as i32, Ordering::SeqCst);
+        println!("{}", ctrl.get_bdev_path());
+    };
+    let served = ctrl.run_target(init, q_fn, started).map_err(|e| format!("ublk: {e}"));
+    to_owner.quit();
+    let flushed = owner.join().map_err(|_| "the array's thread died".to_string())?;
+    if let Some(path) = socket {
+        let _ = std::fs::remove_file(path);
+    }
+    served?;
     flushed.map_err(|e| format!("final flush: {e:?}"))
 }
 

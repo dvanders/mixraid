@@ -99,6 +99,8 @@ pub enum Error {
     /// holds. Nothing is changed; the device must be made smaller
     /// first.
     NoRoom,
+    /// The job was asked to give up before it was done.
+    Stopped,
 }
 
 /// Blocks put right, by what was wrong with them.
@@ -120,6 +122,8 @@ pub struct ScrubReport {
     pub stripes: u64,
     pub repaired: Stats,
     pub lost: Vec<(ChunkId, u64)>,
+    /// It was asked to give up before the end.
+    pub stopped: bool,
 }
 
 /// What a block's checksum should be, from the copies that could be read.
@@ -307,6 +311,14 @@ pub struct Array<D: Dev> {
     /// Stripe units read ahead of their use, by drive and offset, as
     /// they were on the drives; any write to a drive empties this.
     ahead: RefCell<HashMap<(DriveId, u64), Vec<u8>>>,
+    /// Called by long jobs (scrub, rebuild, slab moves, repacks) every
+    /// so many stripes, with the array in a state any request may
+    /// find it in: whoever serves the array answers what is waiting.
+    breather: Option<Breather<D>>,
+    /// While a slab is moved or a chunk repacked: the stripes written
+    /// or discarded since, which must be copied again.
+    dirty: Option<HashSet<(ChunkId, u64)>>,
+    stopping: bool,
     /// Checksum blocks as they are on the drives, by drive and offset,
     /// so that a read need not fetch three of them for every unit.
     csum_cache: RefCell<HashMap<(DriveId, u64), Vec<u8>>>,
@@ -331,6 +343,9 @@ struct LogPos {
     /// Its sequence number.
     seq: u64,
 }
+
+/// What a long job calls to let requests in.
+pub type Breather<D> = Box<dyn FnMut(&mut Array<D>) + Send>;
 
 const SLAB_BLOCKS: u64 = SLAB / BLOCK;
 const BITMAP_WORDS: usize = units_per_slab().div_ceil(64) as usize;
@@ -370,6 +385,9 @@ impl<D: Dev> Array<D> {
             sick: RefCell::new(Vec::new()),
             evicting: false,
             csum_cache: RefCell::new(HashMap::new()),
+            breather: None,
+            dirty: None,
+            stopping: false,
             ahead: RefCell::new(HashMap::new()),
             waiting_blocks: HashMap::new(),
             waiting_bytes: 0,
@@ -576,6 +594,42 @@ impl<D: Dev> Array<D> {
         self.devs[drive as usize].as_ref()
     }
 
+    /// Has long jobs call `f` between batches of stripes, to read and
+    /// write the array as it likes. Without one they run through.
+    pub fn set_breather(&mut self, f: Option<Breather<D>>) {
+        self.breather = f;
+    }
+
+    /// Lets requests in. Anything may have been read, written, flushed
+    /// or discarded when this returns; nothing else has changed.
+    /// `Stopped` if the job was meanwhile asked to give up.
+    fn breathe(&mut self) -> Result<(), Error> {
+        if let Some(mut f) = self.breather.take() {
+            f(self);
+            self.breather = Some(f);
+        }
+        if self.stopping {
+            return Err(Error::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Asks the long job that is running, and any started later, to
+    /// give up at its next pause: a slab move or a repack leaves no
+    /// trace, a rebuild or the emptying of a drive carries on when
+    /// asked again.
+    pub fn stop_jobs(&mut self, stop: bool) {
+        self.stopping = stop;
+    }
+
+    /// Notes that a stripe's data is changing, for a job that is
+    /// copying it.
+    fn touch(&mut self, chunk: ChunkId, stripe: u64) {
+        if let Some(dirty) = &mut self.dirty {
+            dirty.insert((chunk, stripe));
+        }
+    }
+
     fn is_written(&self, chunk: ChunkId, stripe: u64) -> bool {
         self.written[chunk as usize][(stripe / 64) as usize] & (1 << (stripe % 64)) != 0
     }
@@ -758,6 +812,71 @@ impl<D: Dev> Array<D> {
             self.sync_log()?;
         }
         Ok(())
+    }
+
+    /// Copies `member`'s slab of chunk `c` to where `there` has it,
+    /// letting requests in between batches, then copies again what
+    /// they changed, until the new slab is the old one's equal with
+    /// nothing waiting and nothing in the log. No request is let in
+    /// after that: the caller changes the map next.
+    fn copy_slab(
+        &mut self,
+        c: &Chunk,
+        there: &Chunk,
+        sh: &Shape,
+        member: usize,
+    ) -> Result<u64, Error> {
+        let new = there.members[member];
+        let mut moved = 0;
+        let mut stripes = self.written_stripes(c.id);
+        let mut last = false;
+        loop {
+            for (i, &s) in stripes.iter().enumerate() {
+                if i % AHEAD_STRIPES == 0 {
+                    if !last {
+                        self.breathe()?;
+                    }
+                    self.read_ahead_stripes(c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                }
+                if !self.is_written(c.id, s) {
+                    continue;
+                }
+                let st = self.load(c, sh, s)?;
+                let mut units = vec![false; sh.width];
+                units[sh.slot(s, member)] = true;
+                // The slab holds its own unit's checksums and a copy of
+                // those of the next two members.
+                let mut csums = vec![false; sh.width];
+                for k in 0..sh.csum_copies() {
+                    csums[sh.slot(s, (member + k) % sh.width)] = true;
+                }
+                self.store_soon(there, sh, s, &st, &units, &csums)?;
+                moved += 1;
+            }
+            // What was held back is written now, and counts as changed.
+            self.close_open()?;
+            let dirty = std::mem::take(self.dirty.as_mut().expect("a copy is under way"));
+            stripes = dirty
+                .into_iter()
+                .filter(|d| d.0 == c.id)
+                .map(|d| d.1)
+                .collect();
+            stripes.sort_unstable();
+            if stripes.is_empty() {
+                break;
+            }
+            // From here on nothing is let in, so this ends.
+            last = true;
+        }
+        // Records in the log name the old slab: none may be left to
+        // replay once the map names the new one.
+        self.checkpoint()?;
+        let bitmap = self.bitmap_block(c.id);
+        self.put(None, new.drive, bitmap_offset(new), &bitmap);
+        self.flush_drives();
+        // The map may name the new slab only if all of it is there.
+        self.evict()?;
+        Ok(moved)
     }
 
     /// Keeps a transaction's writes in memory until the log is durable
@@ -1497,6 +1616,7 @@ impl<D: Dev> Array<D> {
                         unit.copy_from_slice(src);
                     }
                     st.compute_parity(&sh);
+                    self.touch(id, s);
                     let (txn, whole, _) = &mut group;
                     txn.intent(id, s);
                     whole.push(Whole { c, sh, s, st });
@@ -1559,6 +1679,7 @@ impl<D: Dev> Array<D> {
             // assume the stripe's in-place data had all arrived.
             self.checkpoint()?;
         }
+        self.touch(c.id, s);
         // A first write lays down the whole stripe, zeros included, so
         // that the drives hold what the checksums describe.
         let fresh = !self.is_written(c.id, s);
@@ -1634,6 +1755,7 @@ impl<D: Dev> Array<D> {
                 // a power cut before the next one may bring it back as
                 // written, settled: one of the things it has held.
                 self.clear_written(id, s);
+                self.touch(id, s);
                 changed = true;
                 forgotten += 1;
             }
@@ -1685,30 +1807,10 @@ impl<D: Dev> Array<D> {
 
         let mut there = c.clone();
         there.members[member] = new;
-        let mut moved = 0;
-        let stripes = self.written_stripes(chunk);
-        for (i, &s) in stripes.iter().enumerate() {
-            if i % AHEAD_STRIPES == 0 {
-                self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
-            }
-            let st = self.load(&c, &sh, s)?;
-            let mut units = vec![false; sh.width];
-            units[sh.slot(s, member)] = true;
-            // The slab holds its own unit's checksums and a copy of
-            // those of the next two members.
-            let mut csums = vec![false; sh.width];
-            for k in 0..sh.csum_copies() {
-                csums[sh.slot(s, (member + k) % sh.width)] = true;
-            }
-            self.store_soon(&there, &sh, s, &st, &units, &csums)?;
-            moved += 1;
-        }
-        self.sync_log()?;
-        let bitmap = self.bitmap_block(chunk);
-        self.put(None, to, bitmap_offset(new), &bitmap);
-        self.flush_drives();
-        // The map may name the new slab only if all of it is there.
-        self.evict()?;
+        self.dirty = Some(HashSet::new());
+        let moved = self.copy_slab(&c, &there, &sh, member);
+        self.dirty = None;
+        let moved = moved?;
         if self.writable(to).is_none() {
             // It refused a write and has been given up.
             return Err(Error::Io);
@@ -1823,67 +1925,118 @@ impl<D: Dev> Array<D> {
     /// gives up the chunks that are left with nothing.
     fn repack(&mut self, new: ChunkId, from: &[usize]) -> Result<(), Error> {
         let (c, sh) = self.chunk(new);
-        let (p, sb) = (crate::layout::slab_payload(), sh.stripe_bytes());
         self.written.resize(self.pool.chunks.len(), vec![0u64; BITMAP_WORDS]);
         self.written[new as usize].fill(0);
         self.forget_csums();
-        let all = vec![true; sh.width];
-        let mut s = 0;
-        while s < units_per_slab() {
-            let n = (units_per_slab() - s).min(AHEAD_STRIPES as u64);
-            let mut data = vec![0u8; (n * sb) as usize];
-            let mut any = vec![false; n as usize];
-            let (mut at, end) = (s * sb, (s + n) * sb);
-            while at < end {
-                let len = (end - at).min(p - at % p);
-                if let Some(&i) = from.get((at / p) as usize) {
-                    let dev = i as u64 * p + at % p;
-                    let mut q = at;
-                    while q < at + len {
-                        let l = (at + len - q).min(sb - q % sb);
-                        if self.any_written(dev + (q - at), l) {
-                            any[(q / sb - s) as usize] = true;
-                        }
-                        q += l;
-                    }
-                    let o = (at - s * sb) as usize;
-                    self.read(dev, &mut data[o..o + len as usize])?;
-                }
-                at += len;
-            }
-            // A stripe none of whose sources was written stays
-            // unwritten.
-            for (i, bytes) in data.chunks(sb as usize).enumerate() {
-                if !any[i] {
-                    continue;
-                }
-                let mut st = Stripe::zeroed(sh.width);
-                for (unit, src) in st.units.iter_mut().zip(bytes.chunks(SU)) {
-                    unit.copy_from_slice(src);
-                }
-                st.compute_parity(&sh);
-                self.store_soon(&c, &sh, s + i as u64, &st, &all, &all)?;
-                self.set_written(new, s + i as u64);
-            }
-            s += n;
-        }
-        self.sync_log()?;
-        let bitmap = self.bitmap_block(new);
-        for m in &c.members {
-            self.dw(m.drive, bitmap_offset(*m), &bitmap);
-        }
-        self.flush_drives();
-        self.evict()?;
-        if c.members.iter().any(|m| self.writable(m.drive).is_none()) {
-            // One of its drives refused a write and has been given up.
+        self.dirty = Some(HashSet::new());
+        let filled = self.fill_chunk(&c, &sh, from);
+        self.dirty = None;
+        if filled.is_err() || c.members.iter().any(|m| self.writable(m.drive).is_none()) {
+            // Or one of its drives refused a write and has been given
+            // up.
             self.written[new as usize].fill(0);
-            return Err(Error::Io);
+            return Err(filled.err().unwrap_or(Error::Io));
         }
         for id in self.pool.switch(new, from) {
             self.written[id as usize].fill(0);
         }
         self.map = AddrMap::new(&self.pool);
         self.write_map()
+    }
+
+    /// Fills the spare chunk `c` with the data of the table entries
+    /// `from`, letting requests in between batches, then copies again
+    /// what they changed, until it holds what they hold with nothing
+    /// waiting and nothing in the log. No request is let in after
+    /// that: the caller changes the table next.
+    fn fill_chunk(&mut self, c: &Chunk, sh: &Shape, from: &[usize]) -> Result<(), Error> {
+        let (p, sb) = (crate::layout::slab_payload(), sh.stripe_bytes());
+        // Where each source piece goes in the new chunk.
+        let place: HashMap<(ChunkId, u16), u64> = from
+            .iter()
+            .enumerate()
+            .map(|(j, &i)| (self.pool.table[i], j as u64))
+            .collect();
+        let all = vec![true; sh.width];
+        let mut stripes: Vec<u64> = (0..units_per_slab()).collect();
+        let mut last = false;
+        loop {
+            for batch in stripes.chunk_by(|a, b| a + 1 == *b && b % AHEAD_STRIPES as u64 != 0) {
+                if !last {
+                    self.breathe()?;
+                }
+                let (s, n) = (batch[0], batch.len() as u64);
+                let mut data = vec![0u8; (n * sb) as usize];
+                let mut any = vec![false; n as usize];
+                let (mut at, end) = (s * sb, (s + n) * sb);
+                while at < end {
+                    let len = (end - at).min(p - at % p);
+                    if let Some(&i) = from.get((at / p) as usize) {
+                        let dev = i as u64 * p + at % p;
+                        let mut q = at;
+                        while q < at + len {
+                            let l = (at + len - q).min(sb - q % sb);
+                            if self.any_written(dev + (q - at), l) {
+                                any[(q / sb - s) as usize] = true;
+                            }
+                            q += l;
+                        }
+                        let o = (at - s * sb) as usize;
+                        self.read(dev, &mut data[o..o + len as usize])?;
+                    }
+                    at += len;
+                }
+                for (i, bytes) in data.chunks(sb as usize).enumerate() {
+                    let t = s + i as u64;
+                    if !any[i] {
+                        // A stripe none of whose sources is written
+                        // is not written either.
+                        self.clear_written(c.id, t);
+                        continue;
+                    }
+                    let mut st = Stripe::zeroed(sh.width);
+                    for (unit, src) in st.units.iter_mut().zip(bytes.chunks(SU)) {
+                        unit.copy_from_slice(src);
+                    }
+                    st.compute_parity(sh);
+                    self.store_soon(c, sh, t, &st, &all, &all)?;
+                    self.set_written(c.id, t);
+                }
+            }
+            // What was held back is written now, and counts as changed.
+            self.close_open()?;
+            let dirty = std::mem::take(self.dirty.as_mut().expect("a copy is under way"));
+            let mut again = std::collections::BTreeSet::new();
+            for (id, stripe) in dirty {
+                let from_sb = Shape::of(&self.pool.chunks[id as usize])
+                    .expect("a data chunk")
+                    .stripe_bytes();
+                let (mut at, end) = (stripe * from_sb, (stripe + 1) * from_sb);
+                while at < end {
+                    let len = (end - at).min(p - at % p);
+                    if let Some(j) = place.get(&(id, (at / p) as u16)) {
+                        let to = j * p + at % p;
+                        again.extend(to / sb..(to + len).div_ceil(sb));
+                    }
+                    at += len;
+                }
+            }
+            stripes = again.into_iter().collect();
+            if stripes.is_empty() {
+                break;
+            }
+            // From here on nothing is let in, so this ends.
+            last = true;
+        }
+        // Records in the log name the old chunks' slabs: none may be
+        // left to replay once the table names the new chunk.
+        self.checkpoint()?;
+        let bitmap = self.bitmap_block(c.id);
+        for m in &c.members {
+            self.dw(m.drive, bitmap_offset(*m), &bitmap);
+        }
+        self.flush_drives();
+        self.evict()
     }
 
     /// Cuts the device down to `bytes`, rounded up to whole pieces of
@@ -2090,12 +2243,20 @@ impl<D: Dev> Array<D> {
         let _ = self.sync_log();
         let before = self.stats;
         let mut report = ScrubReport::default();
-        for id in self.data_chunks() {
+        'chunks: for id in self.data_chunks() {
             let (c, sh) = self.chunk(id);
             let stripes = self.written_stripes(id);
             for (i, &s) in stripes.iter().enumerate() {
                 if i % AHEAD_STRIPES == 0 {
+                    if self.breathe().is_err() {
+                        report.stopped = true;
+                        break 'chunks;
+                    }
                     self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                }
+                if !self.is_written(id, s) {
+                    // Discarded since the list was made.
+                    continue;
                 }
                 report.stripes += 1;
                 let Ok(mut st) = self.load(&c, &sh, s) else {
@@ -2174,9 +2335,15 @@ impl<D: Dev> Array<D> {
             let (c, sh) = self.chunk(id);
             let Some(member) = c.members.iter().position(|m| m.drive == drive) else { continue };
             let stripes = self.written_stripes(id);
+            // Stripes written from now on reach the new drive as they
+            // are written; those discarded need nothing.
             for (i, &s) in stripes.iter().enumerate() {
                 if i % AHEAD_STRIPES == 0 {
+                    self.breathe()?;
                     self.read_ahead_stripes(&c, &stripes[i..stripes.len().min(i + AHEAD_STRIPES)]);
+                }
+                if !self.is_written(id, s) {
+                    continue;
                 }
                 let st = self.load(&c, &sh, s)?;
                 let mut units = vec![false; sh.width];
@@ -2211,6 +2378,7 @@ mod tests {
     use crate::testutil::Rng;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::Mutex;
 
     type Devs = Vec<Arc<MemDev>>;
 
@@ -3149,6 +3317,182 @@ mod tests {
             b.fail_drive(y);
             model.check(&mut b);
         }
+    }
+
+    /// Requests for a long job to let in: each time, a few writes, now
+    /// and then a discard of a stretch that was written, a flush, and
+    /// a look at something written before.
+    fn chatter(
+        a: &mut Array<Arc<MemDev>>,
+        model: &Arc<Mutex<Model>>,
+        seed: u64,
+    ) -> Arc<Mutex<u64>> {
+        let model = model.clone();
+        let calls = Arc::new(Mutex::new(0u64));
+        let count = calls.clone();
+        let mut rng = Rng::new(seed);
+        a.set_breather(Some(Box::new(move |a| {
+            let mut model = model.lock().unwrap();
+            *count.lock().unwrap() += 1;
+            scribble(a, &mut model, &mut rng, 2);
+            // One of a dozen megabytes spread over the device: written
+            // in full, whole stripes and all, or forgotten.
+            for _ in 0..4 {
+                let off = rng.below(12) * (a.size() / 12) / (1 << 20) * (1 << 20);
+                match rng.below(6) {
+                    0 => a.flush().unwrap(),
+                    1 | 2 => {
+                        let mut data = vec![0u8; 1 << 20];
+                        rng.fill(&mut data);
+                        a.write(off, &data).unwrap();
+                        model.write(off, &data);
+                    }
+                    3 => {
+                        // Whole stripes of it are forgotten and read as
+                        // zeros from now on; the rest stays as it was.
+                        a.discard(off, 1 << 20).unwrap();
+                        let mut now = vec![0u8; 1 << 20];
+                        a.read(off, &mut now).unwrap();
+                        for (i, blk) in now.chunks(B).enumerate() {
+                            let n = off / BLOCK + i as u64;
+                            let was = model.0.get(&n);
+                            assert!(
+                                blk.iter().all(|&b| b == 0) || was.is_some_and(|w| w == blk),
+                                "block {n} after a discard"
+                            );
+                        }
+                        model.write(off, &now);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((&n, want)) = model.0.range(rng.below(a.size() / BLOCK)..).next() {
+                let mut buf = vec![0u8; B];
+                a.read(n * BLOCK, &mut buf).unwrap();
+                assert!(buf == *want, "block {n} differs while a job runs");
+            }
+        })));
+        calls
+    }
+
+    fn settled(a: &mut Array<Arc<MemDev>>, model: &Arc<Mutex<Model>>) {
+        a.set_breather(None);
+        a.flush().unwrap();
+        model.lock().unwrap().check(a);
+        let report = a.scrub();
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        // Nor did any read on the way have to put something right:
+        // parity would hide a stripe that a copy had missed.
+        assert_eq!(a.stats, Stats::default());
+    }
+
+    #[test]
+    fn requests_are_served_while_long_jobs_run() {
+        let (mut a, mut devs) = make(2, &[7, 7, 7, 7, 7]);
+        let model = Arc::new(Mutex::new(Model::default()));
+        scribble(&mut a, &mut model.lock().unwrap(), &mut Rng::new(90), 300);
+        // Enough written in a row, where the requests will land, that
+        // every job has batches after its first to let them in.
+        let mut rng = Rng::new(95);
+        for slot in 0..12 {
+            let off = slot * (a.size() / 12) / (1 << 20) * (1 << 20);
+            let mut data = vec![0u8; 16 << 20];
+            rng.fill(&mut data);
+            a.write(off, &data).unwrap();
+            model.lock().unwrap().write(off, &data);
+        }
+        a.flush().unwrap();
+
+        // A scrub.
+        let calls = chatter(&mut a, &model, 91);
+        let report = a.scrub();
+        assert!(*calls.lock().unwrap() > 3, "scrub let nothing in");
+        assert_eq!((report.repaired, report.lost.len()), (Stats::default(), 0));
+        settled(&mut a, &model);
+
+        // A drive replaced.
+        a.fail_drive(1);
+        let calls = chatter(&mut a, &model, 92);
+        let new = Arc::new(MemDev::new(drive_bytes(7)));
+        a.replace(1, new.clone()).unwrap();
+        devs[1] = new;
+        assert!(*calls.lock().unwrap() > 3, "the rebuild let nothing in");
+        settled(&mut a, &model);
+        for (x, y) in [(1, 1), (0, 1), (1, 4), (2, 3)] {
+            let (mut b, _) = fork(&mut a, &devs);
+            b.fail_drive(x);
+            b.fail_drive(y);
+            model.lock().unwrap().check(&mut b);
+        }
+
+        // A drive added: slabs moved, chunks repacked, the pool grown.
+        let size = a.size();
+        let new = Arc::new(MemDev::new(drive_bytes(7)));
+        a.add(new.clone()).unwrap();
+        devs.push(new);
+        let calls = chatter(&mut a, &model, 93);
+        let (moves, widened, _) = a.rebalance(|_| ()).unwrap();
+        assert!(moves > 0 && widened > 0 && *calls.lock().unwrap() > 10);
+        assert!(a.size() > size);
+        settled(&mut a, &model);
+        for (x, y) in [(5, 5), (0, 5), (1, 2), (3, 4)] {
+            let (mut b, _) = fork(&mut a, &devs);
+            b.fail_drive(x);
+            b.fail_drive(y);
+            model.lock().unwrap().check(&mut b);
+        }
+
+        // A drive taken out.
+        let fits = a.size_without(0).unwrap();
+        a.shrink(fits).unwrap();
+        model.lock().unwrap().0.retain(|n, _| n * BLOCK < fits);
+        let calls = chatter(&mut a, &model, 94);
+        a.remove(0, |_| ()).unwrap();
+        assert!(*calls.lock().unwrap() > 10);
+        is_out(&a, 0);
+        settled(&mut a, &model);
+        drop(a);
+        let mut b = Array::assemble(devs[1..].to_vec()).unwrap();
+        for (x, y) in [(1, 2), (3, 5), (4, 4)] {
+            let (mut c, _) = fork(&mut b, &devs);
+            c.fail_drive(x);
+            c.fail_drive(y);
+            model.lock().unwrap().check(&mut c);
+        }
+    }
+
+    #[test]
+    fn what_is_discarded_while_a_chunk_is_repacked_stays_discarded() {
+        let (mut a, _devs) = make(2, &[7, 7, 7, 7, 7]);
+        let mut rng = Rng::new(96);
+        let slots: Vec<u64> = (0..12).map(|i| i * (a.size() / 12) / (1 << 20) * (1 << 20)).collect();
+        for &off in &slots {
+            let mut data = vec![0u8; 16 << 20];
+            rng.fill(&mut data);
+            a.write(off, &data).unwrap();
+        }
+        a.flush().unwrap();
+        a.add(Arc::new(MemDev::new(drive_bytes(7)))).unwrap();
+        while let Some((chunk, member, to)) = a.pool().level_move() {
+            a.move_slab(chunk, member, to).unwrap();
+        }
+        // Everything is discarded the second time the repacking lets
+        // a request in: part of a chunk has been copied by then.
+        let mut calls = 0;
+        a.set_breather(Some(Box::new(move |a| {
+            calls += 1;
+            if calls == 2 {
+                a.discard(0, a.size()).unwrap();
+            }
+        })));
+        assert!(a.widen().unwrap() > 0);
+        a.set_breather(None);
+        let mut buf = vec![1u8; 16 << 20];
+        for &off in &slots {
+            a.read(off, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == 0), "what was at {off} is back");
+        }
+        assert_eq!(a.scrub().stripes, 0);
     }
 
     #[test]

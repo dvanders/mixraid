@@ -7,6 +7,7 @@
 pub mod alloc;
 pub mod array;
 pub mod crc;
+pub mod ctl;
 pub mod dev;
 pub mod filedev;
 pub mod geom;

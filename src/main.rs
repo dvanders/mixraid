@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::process::ExitCode;
 
 use mixraid::alloc::{ChunkKind, DriveState, Policy, Pool};
@@ -18,32 +19,39 @@ mixraid serve FILE...
 mixraid stop N
     Stops /dev/ublkbN.
 mixraid scrub FILE...
-    Verifies every written stripe of a pool that is not being served.
+    Verifies every written stripe, repairing what it can.
 mixraid replace N NEW FILE...
-    Rebuilds drive N of a pool that is not being served onto NEW, a file
-    at least as big, from the pool's other drives FILE. What NEW held is
-    gone. If interrupted, serve or scrub carries on with NEW among FILE.
+    Rebuilds drive N, which is missing, onto NEW, a file at least as
+    big, from the pool's other drives FILE. What NEW held is gone. If
+    interrupted, serve or scrub carries on with NEW among FILE.
 mixraid add NEW FILE...
-    Takes NEW, a file of any size from one slab up, into a pool that is
-    not being served, moves slabs onto it until free space is even, and
-    grows the pool by the chunks that then fit. What NEW held is gone.
-    The filesystem on the device is grown separately, once it is served.
+    Takes NEW, a file of any size from one slab up, into the pool, moves
+    slabs onto it until free space is even, repacks narrow chunks into
+    wider ones, and grows the device by the chunks that then fit. What
+    NEW held is gone. The filesystem on the device is grown separately.
 mixraid rebalance FILE...
     Carries on with an add that was interrupted. Name every file, the
     added one too.
+mixraid remove N FILE...
+    Takes drive N out of the pool, moving what it holds to the others.
+    N may be a drive that is missing; else name its file with the rest.
+    If the others have too little room, says how small the device must
+    be made first. If interrupted, the same command carries on.
+mixraid cancel FILE...
+    Has the scrub, replace, add, rebalance or remove that is running on
+    a served pool give up at its next pause.
 mixraid shrink SIZE FILE...
     Cuts the device of a pool that is not being served down to SIZE,
     rounded up to a whole slab's worth. What is stored past the new end
     is gone: shrink the filesystem first, to SIZE or less.
-mixraid remove N FILE...
-    Takes drive N out of a pool that is not being served, moving what it
-    holds to the others. N may be a drive that is missing; else name its
-    file with the rest. If the others have too little room, says how
-    small the device must be made first. If interrupted, the same
-    command carries on.
 mixraid status FILE...
     Shows a pool's drives and size, as its map on FILE has them. Changes
     nothing, and works while the pool is served.
+
+Scrub, replace, add, rebalance and remove work on a pool whether or not
+it is being served: if it is, the serving process does the work between
+the device's requests, and FILE need only name enough of the pool's
+files to find it.
 
 Sizes: 12.7T or 12.7TiB (binary, as lsblk prints), 14TB (decimal, as on
 the label), or bytes. Defaults: --parity 2, --max-width 16, --log 4G.";
@@ -68,7 +76,8 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("scrub") => scrub(&args[1..]),
         Some("replace") => replace(&args[1..]),
         Some("add") => add(&args[1..]),
-        Some("rebalance") => rebalance(&mut assemble(&args[1..])?),
+        Some("rebalance") => rebalance(&args[1..]),
+        Some("cancel") => cancel(&args[1..]),
         Some("shrink") => shrink(&args[1..]),
         Some("remove") => remove(&args[1..]),
         Some("status") => status(&args[1..]),
@@ -118,13 +127,57 @@ fn assemble(paths: &[String]) -> Result<Array<FileDev>, String> {
     Array::assemble(open_all(paths)?).map_err(|e| format!("cannot open the pool: {e:?}"))
 }
 
-fn describe(a: &Array<FileDev>) {
+type Out<'a> = &'a mut dyn Write;
+
+/// Output that nobody may be reading any more is not an error.
+macro_rules! say {
+    ($out:expr, $($arg:tt)*) => {{ let _ = writeln!($out, $($arg)*); }};
+}
+
+fn describe(a: &Array<FileDev>, out: Out) {
     let pool = a.pool();
-    println!("pool {:016x}, map generation {}, parity {}", pool.id, pool.generation, pool.policy.parity);
+    say!(out, "pool {:016x}, map generation {}, parity {}", pool.id, pool.generation, pool.policy.parity);
     for d in &pool.drives {
-        println!("  drive {} {:>12}  {:?}", d.id, size::show(d.bytes), d.state);
+        say!(out, "  drive {} {:>12}  {:?}", d.id, size::show(d.bytes), d.state);
     }
-    println!("size {}", size::show(a.size()));
+    say!(out, "size {}", size::show(a.size()));
+}
+
+/// The pool these files are of, if a process is serving it: its
+/// commands then go to that process.
+fn served(paths: &[String]) -> Option<u64> {
+    let devs: Vec<FileDev> =
+        paths.iter().filter_map(|p| FileDev::open_read_only(std::path::Path::new(p)).ok()).collect();
+    let (pool, _) = Array::look(devs).ok()?;
+    // Asked for nothing: is anyone there?
+    let listening = mixraid::ctl::ask(pool.id, &["hello".to_string()], &mut std::io::sink());
+    listening.map(|_| pool.id)
+}
+
+fn absolute(path: &str) -> Result<String, String> {
+    let p = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(p.to_string_lossy().into_owned())
+}
+
+/// Runs a command in the process that serves the pool.
+fn remote(pool: u64, args: &[String]) -> Result<(), String> {
+    mixraid::ctl::ask(pool, args, &mut std::io::stdout())
+        .unwrap_or(Err("the process serving the pool has gone".into()))
+}
+
+/// A command as the serving process runs it for another.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn admin(a: &mut Array<FileDev>, args: &[String], out: Out) -> Result<(), String> {
+    let number = |s: &String| s.parse::<u16>().map_err(|_| format!("{s} is not a drive number"));
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["hello"] => Ok(()),
+        ["scrub"] => do_scrub(a, out),
+        ["replace", _, new] => do_replace(a, number(&args[1])?, new, out),
+        ["add", new] => do_add(a, new, out),
+        ["rebalance"] => do_rebalance(a, out),
+        ["remove", _] => do_remove(a, number(&args[1])?, out),
+        _ => Err(format!("{} cannot be done while the pool is served", args.join(" "))),
+    }
 }
 
 fn create(args: &[String]) -> Result<(), String> {
@@ -142,7 +195,7 @@ fn create(args: &[String]) -> Result<(), String> {
         return Err("these files are too small or too few for a pool".into());
     }
     let a = Array::create(pool, devs).map_err(|e| format!("cannot create the pool: {e:?}"))?;
-    describe(&a);
+    describe(&a, &mut std::io::stdout());
     Ok(())
 }
 
@@ -165,17 +218,25 @@ fn status(args: &[String]) -> Result<(), String> {
 }
 
 fn scrub(args: &[String]) -> Result<(), String> {
-    let mut a = assemble(args)?;
+    if let Some(pool) = served(args) {
+        return remote(pool, &["scrub".into()]);
+    }
+    do_scrub(&mut assemble(args)?, &mut std::io::stdout())
+}
+
+fn do_scrub(a: &mut Array<FileDev>, out: Out) -> Result<(), String> {
     let rebuilt = a.resume_rebuilds().map_err(|e| format!("rebuild: {e:?}"))?;
     if rebuilt > 0 {
-        println!("rebuilt {rebuilt} stripes first");
+        say!(out, "rebuilt {rebuilt} stripes first");
     }
+    let evicted = a.evicted;
     let r = a.scrub();
-    println!("{} stripes checked", r.stripes);
-    if a.evicted > 0 {
-        println!("gave up {} drive(s) that refused a write; see status", a.evicted);
+    say!(out, "{} stripes checked{}", r.stripes, if r.stopped { ", then stopped" } else { "" });
+    if a.evicted > evicted {
+        say!(out, "gave up {} drive(s) that refused a write; see status", a.evicted - evicted);
     }
-    println!(
+    say!(
+        out,
         "repaired: {} data blocks, {} parity blocks, {} checksums; {} stripes with parity that did not match",
         r.repaired.data_repaired, r.repaired.parity_repaired, r.repaired.csum_repaired, r.repaired.parity_rewritten
     );
@@ -190,18 +251,27 @@ fn replace(args: &[String]) -> Result<(), String> {
         return Err(format!("replace needs a drive number, the new file and the pool's files\n{USAGE}"));
     };
     let n: u16 = n.parse().map_err(|_| "replace: the drive number comes first")?;
-    let mut a = assemble(rest)?;
+    if let Some(pool) = served(rest) {
+        return remote(pool, &["replace".into(), n.to_string(), absolute(new)?]);
+    }
+    do_replace(&mut assemble(rest)?, n, new, &mut std::io::stdout())
+}
+
+fn do_replace(a: &mut Array<FileDev>, n: u16, new: &str, out: Out) -> Result<(), String> {
     let drive = a.pool().drives.get(n as usize).ok_or(format!("the pool has no drive {n}"))?;
     if drive.state == DriveState::Ok {
-        return Err(format!("drive {n} is there and well; leave its file out to replace it"));
+        return Err(format!("drive {n} is there and well; it has to be missing to be replaced"));
+    }
+    if drive.state == DriveState::Removed {
+        return Err(format!("drive {n} was taken out of the pool; add a drive instead"));
     }
     let dev = FileDev::open(std::path::Path::new(new)).map_err(|e| format!("{new}: {e}"))?;
     if dev.size() < drive.bytes {
         return Err(format!("{new} is smaller than drive {n} ({})", size::show(drive.bytes)));
     }
     let rebuilt = a.replace(n, dev).map_err(|e| format!("rebuild: {e:?}"))?;
-    println!("rebuilt {rebuilt} stripes onto {new}");
-    describe(&a);
+    say!(out, "rebuilt {rebuilt} stripes onto {new}");
+    describe(a, out);
     Ok(())
 }
 
@@ -210,40 +280,46 @@ fn shrink(args: &[String]) -> Result<(), String> {
         return Err(format!("shrink needs the new size and the pool's files\n{USAGE}"));
     };
     let to = size::parse(to)?;
+    if served(rest).is_some() {
+        return Err("the pool is being served; stop the device before it is made smaller".into());
+    }
     let mut a = assemble(rest)?;
     let before = a.size();
     a.shrink(to).map_err(|e| format!("shrink: {e:?}"))?;
-    describe(&a);
+    describe(&a, &mut std::io::stdout());
     println!("smaller by {} ({} bytes now)", size::show(before - a.size()), a.size());
     Ok(())
 }
 
 fn remove(args: &[String]) -> Result<(), String> {
-    use mixraid::array::Error;
-    use std::io::Write;
     let [n, rest @ ..] = args else {
         return Err(format!("remove needs a drive number and the pool's files\n{USAGE}"));
     };
     let n: u16 = n.parse().map_err(|_| "remove: the drive number comes first")?;
-    let mut a = assemble(rest)?;
+    if let Some(pool) = served(rest) {
+        return remote(pool, &["remove".into(), n.to_string()]);
+    }
+    do_remove(&mut assemble(rest)?, n, &mut std::io::stdout())
+}
+
+/// Says how far a job is, now and then.
+fn progress(out: Out, n: u64, what: &str) {
+    if n.is_power_of_two() || n.is_multiple_of(32) {
+        say!(out, "{n} {what}");
+    }
+}
+
+fn do_remove(a: &mut Array<FileDev>, n: u16, out: Out) -> Result<(), String> {
+    use mixraid::array::Error;
     let before = a.size();
-    let steps = a.remove(n, |n| {
-        eprint!("\r{n} steps");
-        let _ = std::io::stderr().flush();
-    });
-    match steps {
-        Ok(steps) => {
-            if steps > 0 {
-                eprintln!();
-            }
-            println!("drive {n} is out of the pool; its file is no longer part of it");
-        }
+    match a.remove(n, |steps| progress(out, steps, "steps")) {
+        Ok(_) => say!(out, "drive {n} is out of the pool; its file is no longer part of it"),
         Err(Error::NoRoom) => {
             let fits = a.size_without(n).unwrap_or(0);
             return Err(format!(
                 "the other drives have too little room for what drive {n} holds.\n\
                  Without it the device can be {fits} bytes ({}) at most; it is {before} bytes.\n\
-                 Shrink the filesystem to that or less, then: mixraid shrink {fits} FILE...",
+                 Shrink the filesystem to that or less, stop the device, then: mixraid shrink {fits} FILE...",
                 size::show(fits)
             ));
         }
@@ -252,9 +328,9 @@ fn remove(args: &[String]) -> Result<(), String> {
         }
         Err(e) => return Err(format!("remove: {e:?}")),
     }
-    describe(&a);
+    describe(a, out);
     if a.size() > before {
-        println!("grown by {}; grow the filesystem once the pool is served", size::show(a.size() - before));
+        say!(out, "grown by {}; grow the filesystem to use it", size::show(a.size() - before));
     }
     Ok(())
 }
@@ -263,7 +339,9 @@ fn add(args: &[String]) -> Result<(), String> {
     let [new, rest @ ..] = args else {
         return Err(format!("add needs the new file and the pool's files\n{USAGE}"));
     };
-    let path = std::path::Path::new(new);
+    if let Some(pool) = served(rest) {
+        return remote(pool, &["add".into(), absolute(new)?]);
+    }
     // If an earlier add was cut short, NEW may be the pool's already,
     // and opening the pool without it would give it up.
     let mut all = rest.to_vec();
@@ -273,48 +351,59 @@ fn add(args: &[String]) -> Result<(), String> {
         Err(mixraid::array::Error::MixedPools) => assemble(rest)?,
         Err(e) => return Err(format!("cannot open the pool: {e:?}")),
     };
+    do_add(&mut a, new, &mut std::io::stdout())
+}
+
+fn do_add(a: &mut Array<FileDev>, new: &str, out: Out) -> Result<(), String> {
+    let path = std::path::Path::new(new);
     // The pool holds NEW open and locked if it is a member.
     let probe = FileDev::open_read_only(path).map_err(|e| format!("{new}: {e}"))?;
     match a.member(&probe) {
-        Some(n) => println!("{new} is drive {n} of the pool already"),
+        Some(n) => say!(out, "{new} is drive {n} of the pool already"),
         None => {
             let dev = FileDev::open(path).map_err(|e| format!("{new}: {e}"))?;
             let n = a.add(dev).map_err(|e| format!("{new}: {e:?}"))?;
-            println!("{new} is drive {n}");
+            say!(out, "{new} is drive {n}");
         }
     }
-    rebalance(&mut a)
+    do_rebalance(a, out)
 }
 
-fn rebalance(a: &mut Array<FileDev>) -> Result<(), String> {
-    use std::io::Write;
-    let before = a.size();
-    let (moves, widened, chunks) = a
-        .rebalance(|n| {
-            eprint!("\rmoved {n} slabs");
-            let _ = std::io::stderr().flush();
-        })
-        .map_err(|e| format!("rebalance: {e:?}"))?;
-    if moves > 0 {
-        eprintln!();
+fn rebalance(args: &[String]) -> Result<(), String> {
+    if let Some(pool) = served(args) {
+        return remote(pool, &["rebalance".into()]);
     }
-    println!("{moves} slabs moved, {widened} wider chunks filled from narrow ones, {chunks} chunks made");
-    describe(a);
+    do_rebalance(&mut assemble(args)?, &mut std::io::stdout())
+}
+
+fn do_rebalance(a: &mut Array<FileDev>, out: Out) -> Result<(), String> {
+    let before = a.size();
+    let (moves, widened, chunks) =
+        a.rebalance(|n| progress(out, n, "slabs moved")).map_err(|e| format!("rebalance: {e:?}"))?;
+    say!(out, "{moves} slabs moved, {widened} wider chunks filled from narrow ones, {chunks} chunks made");
+    describe(a, out);
     if a.size() > before {
-        println!("grown by {}; grow the filesystem once the pool is served", size::show(a.size() - before));
+        say!(out, "grown by {}; grow the filesystem to use it", size::show(a.size() - before));
     }
     Ok(())
+}
+
+fn cancel(args: &[String]) -> Result<(), String> {
+    match served(args) {
+        Some(pool) => remote(pool, &["cancel".into()]),
+        None => Err("nothing is serving this pool".into()),
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn serve(args: &[String]) -> Result<(), String> {
     let mut a = assemble(args)?;
-    describe(&a);
+    describe(&a, &mut std::io::stdout());
     let rebuilt = a.resume_rebuilds().map_err(|e| format!("rebuild: {e:?}"))?;
     if rebuilt > 0 {
         println!("rebuilt {rebuilt} stripes");
     }
-    mixraid::serve::serve(a)
+    mixraid::serve::serve(a, Box::new(admin))
 }
 
 #[cfg(target_os = "linux")]
