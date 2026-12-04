@@ -157,6 +157,27 @@ impl FileDev {
     }
 }
 
+/// Whether the drive at `path` is one without seek times: a block
+/// device the kernel calls non-rotational. `None` for a regular file
+/// or where the kernel does not say.
+pub fn is_fast(path: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.file_type().is_block_device() {
+        return None;
+    }
+    let rdev = meta.rdev();
+    // Linux's encoding of a device number.
+    let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0xfff);
+    let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0xff);
+    let dev = format!("/sys/dev/block/{major}:{minor}");
+    // A partition's queue is its disk's.
+    let said = [format!("{dev}/queue/rotational"), format!("{dev}/../queue/rotational")]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())?;
+    Some(said.trim() == "0")
+}
+
 impl Dev for FileDev {
     fn size(&self) -> u64 {
         self.size

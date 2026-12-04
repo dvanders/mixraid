@@ -207,7 +207,7 @@ pub fn own<D: Dev + 'static>(
     }
     array.set_breather(None);
     array.stop_jobs(false);
-    let flushed = array.flush();
+    let flushed = array.put_away();
     (array, flushed)
 }
 

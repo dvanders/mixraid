@@ -905,18 +905,34 @@ impl<D: Dev> Array<D> {
 
     /// Makes the log durable and writes in place what was waiting on
     /// that. Must come before anything is written in place directly.
-    fn sync_log(&mut self) -> Result<(), Error> {
+    /// Whether every copy of the log is on a fast drive.
+    fn log_is_fast(&self) -> bool {
+        let logs = self.pool.chunks.iter().filter(|c| c.kind == ChunkKind::Log);
+        logs.flat_map(|c| &c.members).all(|m| self.pool.drives[m.drive as usize].fast)
+    }
+
+    /// Makes the log's records durable. What they describe may be
+    /// written in place from then on, now or later.
+    fn log_sync(&mut self) -> Result<(), Error> {
         if self.waiting.is_empty() {
             return Ok(());
         }
         self.log_flush()?;
+        self.waiting.clear();
+        Ok(())
+    }
+
+    fn sync_log(&mut self) -> Result<(), Error> {
+        self.log_sync()?;
+        if self.waiting_blocks.is_empty() {
+            return Ok(());
+        }
         // Every waiting block goes to its drive once, as its newest
         // image, in the order of the drive and in runs as long as they
         // come: a batch of stripes is a few long writes per drive, not
         // one per unit and checksum block. A power cut part-way leaves
         // some blocks old and some new; the log's records and intents
         // put that right, as they would for writes done in turn.
-        self.waiting.clear();
         self.waiting_bytes = 0;
         let mut blocks: Vec<((DriveId, u64), Vec<u8>)> = self.waiting_blocks.drain().collect();
         blocks.sort_unstable_by_key(|b| b.0);
@@ -1169,10 +1185,24 @@ impl<D: Dev> Array<D> {
     /// Makes every acknowledged write durable.
     pub fn flush(&mut self) -> Result<(), Error> {
         self.close_open()?;
-        self.sync_log()?;
-        if self.unsettled.is_empty() {
-            return Ok(());
+        if !self.unsettled.is_empty() {
+            return self.checkpoint();
         }
+        if self.log_is_fast() {
+            // The records are safe on drives that sync at once. Their
+            // blocks stay waiting and go to the slow drives when
+            // enough have gathered, sorted and in long runs: a flush
+            // costs the slow drives nothing.
+            self.log_sync()?;
+            return self.evict();
+        }
+        self.sync_log()
+    }
+
+    /// Writes everything in place and empties the log, as before the
+    /// array is put away.
+    pub fn put_away(&mut self) -> Result<(), Error> {
+        self.close_open()?;
         self.checkpoint()
     }
 
@@ -1299,7 +1329,7 @@ impl<D: Dev> Array<D> {
         match txn {
             Some(t) => t.put(drive, off, data),
             None => {
-                debug_assert!(self.waiting.is_empty(), "written in place ahead of the log");
+                debug_assert!(self.waiting_blocks.is_empty(), "written in place ahead of the log");
                 self.dw(drive, off, data);
             }
         }
@@ -1856,6 +1886,12 @@ impl<D: Dev> Array<D> {
     /// drives; a power cut before that leaves a drive the pool does not
     /// know.
     pub fn add(&mut self, dev: D) -> Result<DriveId, Error> {
+        self.add_as(dev, false)
+    }
+
+    /// As `add`, saying whether the drive is a fast one: the log moves
+    /// to fast drives once there are enough of them for all of it.
+    pub fn add_as(&mut self, dev: D, fast: bool) -> Result<DriveId, Error> {
         self.checkpoint()?;
         let id = self.pool.drives.len() as DriveId;
         let uuid = drive_uuid(self.pool.id, id, self.pool.generation + 1);
@@ -1863,6 +1899,7 @@ impl<D: Dev> Array<D> {
         if pool.add_drive(dev.size(), uuid) != Ok(id) {
             return Err(Error::CannotAdd);
         }
+        pool.drives[id as usize].fast = fast;
         let sb = Superblock { pool: pool.id, uuid, index: id }.encode();
         dev.write(0, &sb).map_err(|_| Error::Io)?;
         dev.write(tail_super(dev.size()), &sb).map_err(|_| Error::Io)?;
@@ -1883,6 +1920,16 @@ impl<D: Dev> Array<D> {
     /// cut, and a rebalance that was cut short carries on when asked
     /// again.
     pub fn rebalance(&mut self, mut each: impl FnMut(u64)) -> Result<(u64, u64, u64), Error> {
+        // The log first, while the fast drives have the room.
+        while let Some(step) = self.pool.log_step() {
+            match step {
+                Step::Log(chunk, member, to) => self.move_log(chunk, member, to)?,
+                Step::Move(chunk, member, to) => {
+                    self.move_slab(chunk, member, to)?;
+                }
+                _ => unreachable!("the log moves by these two"),
+            }
+        }
         let mut moves = 0;
         while let Some((chunk, member, to)) = self.pool.level_move() {
             self.move_slab(chunk, member, to)?;
@@ -3408,7 +3455,22 @@ mod tests {
 
     #[test]
     fn requests_are_served_while_long_jobs_run() {
+        jobs_with_requests(false);
+    }
+
+    /// The same where a flush stops at the log, so that blocks are
+    /// still waiting to be written in place whenever a job goes on.
+    #[test]
+    fn requests_are_served_while_long_jobs_run_with_a_fast_log() {
+        jobs_with_requests(true);
+    }
+
+    fn jobs_with_requests(fast_log: bool) {
         let (mut a, mut devs) = make(2, &[7, 7, 7, 7, 7]);
+        for d in a.pool.chunks[0].members.clone() {
+            a.pool.drives[d.drive as usize].fast = fast_log;
+        }
+        assert_eq!(a.log_is_fast(), fast_log);
         let model = Arc::new(Mutex::new(Model::default()));
         scribble(&mut a, &mut model.lock().unwrap(), &mut Rng::new(90), 300);
         // Enough written in a row, where the requests will land, that
@@ -3513,6 +3575,40 @@ mod tests {
             assert!(buf.iter().all(|&b| b == 0), "what was at {off} is back");
         }
         assert_eq!(a.scrub().stripes, 0);
+    }
+
+    #[test]
+    fn the_log_moves_to_fast_drives_when_there_are_enough() {
+        let (mut a, mut devs, mut model) = mixed(97, 80);
+        let log_on = |a: &Array<Arc<MemDev>>| -> Vec<DriveId> {
+            let mut on: Vec<DriveId> = a.pool().chunks[0].members.iter().map(|m| m.drive).collect();
+            on.sort_unstable();
+            on
+        };
+        assert_eq!(log_on(&a), [0, 1, 2]);
+        for n in 0..3 {
+            let new = Arc::new(MemDev::new(drive_bytes(2)));
+            assert_eq!(a.add_as(new.clone(), true), Ok(6 + n));
+            devs.push(new);
+            a.rebalance(|_| ()).unwrap();
+            // Two fast drives would leave a copy on a slow one.
+            assert_eq!(log_on(&a), if n < 2 { [0, 1, 2] } else { [6, 7, 8] }, "with {} fast", n + 1);
+        }
+        scribble(&mut a, &mut model, &mut Rng::new(98), 100);
+        // Unflushed in place, but in the log: the next start reads it
+        // from the fast drives, any two of which may be gone.
+        a.close_open().unwrap();
+        a.sync_log().unwrap();
+        for gone in [vec![], vec![6, 7], vec![7, 8], vec![0, 8]] {
+            // Opened without them: the log is read from what is left.
+            let here = devs.iter().enumerate().filter(|(i, _)| !gone.contains(i));
+            let devs: Devs = here.map(|(_, d)| Arc::new(d.fork())).collect();
+            let mut b = Array::assemble(devs).unwrap();
+            assert!(b.pool().drives[6..].iter().all(|d| d.fast) && !b.pool().drives[0].fast);
+            assert_eq!(log_on(&b), [6, 7, 8]);
+            model.check(&mut b);
+        }
+        assert_eq!(a.scrub().repaired, Stats::default());
     }
 
     #[test]

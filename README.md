@@ -72,6 +72,23 @@ twice. `create` destroys what the drives held. Options: `--parity 1|2`,
 `--max-width N` (most drives in one chunk, default 16), `--log SIZE`
 (default 4G; it is kept three times).
 
+**Fast and slow drives.** A drive is fast if it has no seek times
+(flash) and slow otherwise. A block device is what the kernel says it
+is; a regular file counts as slow. `--fast` and `--slow` say it for the
+files that follow them:
+
+    $ mixraid create --slow /dev/sd[a-f] --fast /dev/nvme0n1p4 /dev/nvme1n1p4 /dev/nvme2n1p4
+
+If at least three drives are fast, the log is kept on fast drives only,
+and a flush stops there: the blocks it covers are written to their
+places on the slow drives later, many at a time and in the order of the
+drive. A small synced write then costs the slow drives one read of its
+stripe and nothing else. With fewer the log is where it would be without them: one
+copy on a slow drive would set the pace for all three. What is left of
+a fast drive holds data like any other drive. `status` shows which
+drives are fast and where the log is. `add --fast` brings a fast drive
+into an existing pool, and the log moves once there are three.
+
 ### 3. Serve it and use it
 
     # mixraid serve d?.img &
@@ -203,18 +220,18 @@ replacing it: what it held is worked out from the others, and the pool
 has its full parity again on fewer drives.
 
 Every step is all-or-nothing across a power cut; the same command
-carries on. A pool that has had a drive taken out cannot be opened by a
-mixraid from before this.
+carries on. A pool that has had a drive taken out, or that has a fast
+drive, cannot be opened by a mixraid from before that.
 
 ## Commands
 
-    mixraid plan    [--parity 1|2] [--max-width N] [--log SIZE] DRIVE_SIZE...
-    mixraid create  [--parity 1|2] [--max-width N] [--log SIZE] FILE...
+    mixraid plan    [--parity 1|2] [--max-width N] [--log SIZE] [--fast] DRIVE_SIZE...
+    mixraid create  [--parity 1|2] [--max-width N] [--log SIZE] [--fast|--slow] FILE...
     mixraid serve   FILE...
     mixraid stop    N
     mixraid scrub   FILE...
     mixraid replace N NEW FILE...
-    mixraid add     NEW FILE...
+    mixraid add     [--fast|--slow] NEW FILE...
     mixraid rebalance FILE...
     mixraid remove  N FILE...
     mixraid cancel  FILE...

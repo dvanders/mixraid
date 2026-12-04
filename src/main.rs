@@ -10,10 +10,14 @@ use mixraid::layout::SLAB;
 use mixraid::size;
 
 const USAGE: &str = "\
-mixraid plan [--parity 1|2] [--max-width N] [--log SIZE] DRIVE_SIZE...
+mixraid plan [--parity 1|2] [--max-width N] [--log SIZE] [--fast] DRIVE_SIZE...
     Shows what a pool of drives of these sizes would hold. Writes nothing.
-mixraid create [--parity 1|2] [--max-width N] [--log SIZE] FILE...
-    Makes a new pool on these files. What they held is gone.
+mixraid create [--parity 1|2] [--max-width N] [--log SIZE] [--fast|--slow] FILE...
+    Makes a new pool on these files. What they held is gone. Files
+    after --fast are drives without seek times, such as flash; after
+    --slow, drives with. Before either, a block device is what the
+    kernel says it is and a regular file is slow. If at least three
+    drives are fast, the log is kept on fast drives only.
 mixraid serve FILE...
     Serves the pool on these files as /dev/ublkbN until it is stopped.
 mixraid stop N
@@ -24,7 +28,7 @@ mixraid replace N NEW FILE...
     Rebuilds drive N, which is missing, onto NEW, a file at least as
     big, from the pool's other drives FILE. What NEW held is gone. If
     interrupted, serve or scrub carries on with NEW among FILE.
-mixraid add NEW FILE...
+mixraid add [--fast|--slow] NEW FILE...
     Takes NEW, a file of any size from one slab up, into the pool, moves
     slabs onto it until free space is even, repacks narrow chunks into
     wider ones, and grows the device by the chunks that then fit. What
@@ -90,10 +94,21 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 /// The options `plan` and `create` share, and what is left.
-fn layout_args(args: &[String]) -> Result<(Policy, u32, Vec<String>), String> {
+/// Whether a drive is fast: as an option said, else as the kernel says
+/// of a block device, else not.
+fn class(said: Option<bool>, path: &str) -> bool {
+    said.or(mixraid::filedev::is_fast(std::path::Path::new(path))).unwrap_or(false)
+}
+
+/// The layout options, and the files or sizes with what `--fast` or
+/// `--slow` before them said, if either did.
+type Layout = (Policy, u32, Vec<(String, Option<bool>)>);
+
+fn layout_args(args: &[String]) -> Result<Layout, String> {
     let mut policy = Policy::default();
     let mut log = 4 * SLAB;
     let mut rest = Vec::new();
+    let mut fast = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
@@ -106,8 +121,10 @@ fn layout_args(args: &[String]) -> Result<(Policy, u32, Vec<String>), String> {
                     value("--max-width")?.parse().map_err(|_| "--max-width: a number")?
             }
             "--log" => log = size::parse(value("--log")?)?,
+            "--fast" => fast = Some(true),
+            "--slow" => fast = Some(false),
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
-            s => rest.push(s.to_string()),
+            s => rest.push((s.to_string(), fast)),
         }
     }
     Ok((policy, log.div_ceil(SLAB) as u32, rest))
@@ -138,7 +155,8 @@ fn describe(a: &Array<FileDev>, out: Out) {
     let pool = a.pool();
     say!(out, "pool {:016x}, map generation {}, parity {}", pool.id, pool.generation, pool.policy.parity);
     for d in &pool.drives {
-        say!(out, "  drive {} {:>12}  {:?}", d.id, size::show(d.bytes), d.state);
+        let fast = if d.fast { "  fast" } else { "" };
+        say!(out, "  drive {} {:>12}  {:?}{fast}", d.id, size::show(d.bytes), d.state);
     }
     say!(out, "size {}", size::show(a.size()));
 }
@@ -173,7 +191,7 @@ fn admin(a: &mut Array<FileDev>, args: &[String], out: Out) -> Result<(), String
         ["hello"] => Ok(()),
         ["scrub"] => do_scrub(a, out),
         ["replace", _, new] => do_replace(a, number(&args[1])?, new, out),
-        ["add", new] => do_add(a, new, out),
+        ["add", new, fast] => do_add(a, new, fast == "fast", out),
         ["rebalance"] => do_rebalance(a, out),
         ["remove", _] => do_remove(a, number(&args[1])?, out),
         _ => Err(format!("{} cannot be done while the pool is served", args.join(" "))),
@@ -181,7 +199,8 @@ fn admin(a: &mut Array<FileDev>, args: &[String], out: Out) -> Result<(), String
 }
 
 fn create(args: &[String]) -> Result<(), String> {
-    let (policy, log_slabs, paths) = layout_args(args)?;
+    let (policy, log_slabs, files) = layout_args(args)?;
+    let paths: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
     let devs = open_all(&paths)?;
     let sizes: Vec<u64> = devs.iter().map(|d| d.size()).collect();
     let mut id = [0u8; 8];
@@ -189,6 +208,9 @@ fn create(args: &[String]) -> Result<(), String> {
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut id))
         .map_err(|e| format!("/dev/urandom: {e}"))?;
     let mut pool = Pool::new(policy, &sizes)?.with_id(u64::from_le_bytes(id));
+    for (d, (path, said)) in pool.drives.iter_mut().zip(&files) {
+        d.fast = class(*said, path);
+    }
     pool.alloc_log(log_slabs)?;
     pool.fill();
     if pool.data_bytes() == 0 {
@@ -211,8 +233,18 @@ fn status(args: &[String]) -> Result<(), String> {
     println!("pool {:016x}, map generation {}, parity {}", pool.id, pool.generation, pool.policy.parity);
     for (d, here) in pool.drives.iter().zip(here) {
         let absent = if here || d.state.gone() { "" } else { "  (not among the files)" };
-        println!("  drive {} {:>12}  {:?}{absent}", d.id, size::show(d.bytes), d.state);
+        let fast = if d.fast { "  fast" } else { "" };
+        println!("  drive {} {:>12}  {:?}{fast}{absent}", d.id, size::show(d.bytes), d.state);
     }
+    let mut log: Vec<u16> = pool
+        .chunks
+        .iter()
+        .filter(|c| c.kind == ChunkKind::Log)
+        .flat_map(|c| c.members.iter().map(|m| m.drive))
+        .collect();
+    log.sort_unstable();
+    log.dedup();
+    println!("log on drives {log:?}");
     println!("size {}", size::show(mixraid::geom::AddrMap::new(&pool).size()));
     Ok(())
 }
@@ -336,11 +368,18 @@ fn do_remove(a: &mut Array<FileDev>, n: u16, out: Out) -> Result<(), String> {
 }
 
 fn add(args: &[String]) -> Result<(), String> {
+    let (said, args) = match args.first().map(String::as_str) {
+        Some("--fast") => (Some(true), &args[1..]),
+        Some("--slow") => (Some(false), &args[1..]),
+        _ => (None, args),
+    };
     let [new, rest @ ..] = args else {
         return Err(format!("add needs the new file and the pool's files\n{USAGE}"));
     };
+    let fast = class(said, new);
     if let Some(pool) = served(rest) {
-        return remote(pool, &["add".into(), absolute(new)?]);
+        let fast = if fast { "fast" } else { "slow" };
+        return remote(pool, &["add".into(), absolute(new)?, fast.into()]);
     }
     // If an earlier add was cut short, NEW may be the pool's already,
     // and opening the pool without it would give it up.
@@ -351,10 +390,10 @@ fn add(args: &[String]) -> Result<(), String> {
         Err(mixraid::array::Error::MixedPools) => assemble(rest)?,
         Err(e) => return Err(format!("cannot open the pool: {e:?}")),
     };
-    do_add(&mut a, new, &mut std::io::stdout())
+    do_add(&mut a, new, fast, &mut std::io::stdout())
 }
 
-fn do_add(a: &mut Array<FileDev>, new: &str, out: Out) -> Result<(), String> {
+fn do_add(a: &mut Array<FileDev>, new: &str, fast: bool, out: Out) -> Result<(), String> {
     let path = std::path::Path::new(new);
     // The pool holds NEW open and locked if it is a member.
     let probe = FileDev::open_read_only(path).map_err(|e| format!("{new}: {e}"))?;
@@ -362,8 +401,8 @@ fn do_add(a: &mut Array<FileDev>, new: &str, out: Out) -> Result<(), String> {
         Some(n) => say!(out, "{new} is drive {n} of the pool already"),
         None => {
             let dev = FileDev::open(path).map_err(|e| format!("{new}: {e}"))?;
-            let n = a.add(dev).map_err(|e| format!("{new}: {e:?}"))?;
-            say!(out, "{new} is drive {n}");
+            let n = a.add_as(dev, fast).map_err(|e| format!("{new}: {e:?}"))?;
+            say!(out, "{new} is drive {n}{}", if fast { ", a fast one" } else { "" });
         }
     }
     do_rebalance(a, out)
@@ -424,12 +463,15 @@ fn stop(_: &[String]) -> Result<(), String> {
 
 fn plan(args: &[String]) -> Result<(), String> {
     let (policy, log_slabs, sizes) = layout_args(args)?;
-    let drives = sizes.iter().map(|s| size::parse(s)).collect::<Result<Vec<u64>, String>>()?;
+    let drives = sizes.iter().map(|s| size::parse(&s.0)).collect::<Result<Vec<u64>, String>>()?;
     if drives.is_empty() {
         return Err(format!("no drive sizes given\n{USAGE}"));
     }
 
     let mut pool = Pool::new(policy, &drives)?;
+    for (d, (_, said)) in pool.drives.iter_mut().zip(&sizes) {
+        d.fast = *said == Some(true);
+    }
     pool.alloc_log(log_slabs)?;
     pool.fill();
 

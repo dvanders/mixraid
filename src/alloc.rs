@@ -123,6 +123,9 @@ pub struct Drive {
     /// Free slab numbers, highest first, so `pop` hands out the lowest.
     free: Vec<u32>,
     slabs: u32,
+    /// A drive without seek times, such as flash: where the log goes
+    /// if there are enough of them.
+    pub fast: bool,
     /// Being emptied: nothing new goes here. Not kept in the map; a
     /// removal that was cut short is asked for again.
     pub leaving: bool,
@@ -208,6 +211,7 @@ impl Pool {
                     state: DriveState::Ok,
                     free: (0..slabs).rev().collect(),
                     slabs,
+                    fast: false,
                     leaving: false,
                 })
             })
@@ -230,7 +234,7 @@ impl Pool {
         policy: Policy,
         id: u64,
         generation: u64,
-        drives: Vec<(u64, u64, DriveState)>,
+        drives: Vec<(u64, u64, DriveState, bool)>,
         chunks: Vec<(ChunkKind, Vec<SlabRef>)>,
         table: Option<Vec<(ChunkId, u16)>>,
     ) -> Result<Pool, String> {
@@ -238,9 +242,10 @@ impl Pool {
         let mut pool = Pool::new(policy, &sizes)?;
         pool.id = id;
         pool.generation = generation;
-        for (d, (uuid, _, state)) in pool.drives.iter_mut().zip(&drives) {
+        for (d, (uuid, _, state, fast)) in pool.drives.iter_mut().zip(&drives) {
             d.uuid = *uuid;
             d.state = *state;
+            d.fast = *fast;
         }
         let mut used: Vec<Vec<bool>> =
             pool.drives.iter().map(|d| vec![false; d.slabs as usize]).collect();
@@ -337,6 +342,14 @@ impl Pool {
             .collect();
         if order.len() < min {
             return None;
+        }
+        // The log goes on fast drives alone if they can hold every
+        // copy of it; a copy on a slow drive would set its pace.
+        if kind == ChunkKind::Log {
+            let fast: Vec<usize> = order.iter().copied().filter(|&i| self.drives[i].fast).collect();
+            if fast.len() >= want {
+                order = fast;
+            }
         }
         order.sort_by_key(|&i| (std::cmp::Reverse(self.drives[i].free.len()), i));
         order.truncate(want);
@@ -436,6 +449,7 @@ impl Pool {
             state: DriveState::Ok,
             free: (0..slabs).rev().collect(),
             slabs,
+            fast: false,
             leaving: false,
         });
         Ok(id)
@@ -507,6 +521,82 @@ impl Pool {
         used
     }
 
+    /// The fast drive with the most room that could take `member` of
+    /// log chunk `c`.
+    fn log_move_to(&self, c: &Chunk, member: usize) -> Option<DriveId> {
+        self.drives
+            .iter()
+            .filter(|d| d.fast && self.takes(d.id) && !d.free.is_empty())
+            .filter(|d| c.members.iter().enumerate().all(|(i, m)| i == member || m.drive != d.id))
+            .filter(|d| d.id != c.members[member].drive)
+            .max_by_key(|d| (d.free.len(), std::cmp::Reverse(d.id)))
+            .map(|d| d.id)
+    }
+
+    /// A data slab to move off a fast drive that is full, to make room
+    /// there for `member` of log chunk `c`: the slab's chunk and
+    /// member, and a drive with room that has none of that chunk.
+    fn room_for_log(&self, c: &Chunk, member: usize) -> Option<(ChunkId, usize, DriveId)> {
+        let wanted = self.drives.iter().filter(|d| {
+            d.fast
+                && self.takes(d.id)
+                && c.members.iter().enumerate().all(|(i, m)| i == member || m.drive != d.id)
+                && d.id != c.members[member].drive
+        });
+        for f in wanted {
+            for data in self.chunks.iter().rev().filter(|x| x.pieces() > 0) {
+                let Some(at) = data.members.iter().position(|m| m.drive == f.id) else { continue };
+                let to = self
+                    .drives
+                    .iter()
+                    .filter(|d| self.takes(d.id) && !d.free.is_empty())
+                    .filter(|d| data.members.iter().all(|m| m.drive != d.id))
+                    // To a slow drive if one will do: fast room is
+                    // what is being made.
+                    .max_by_key(|d| (!d.fast, d.free.len(), std::cmp::Reverse(d.id)));
+                if let Some(to) = to {
+                    return Some((data.id, at, to.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// The next step towards a log that is on fast drives alone: a
+    /// member of a log chunk on a slow drive goes to a fast one, or a
+    /// data slab leaves a fast drive that is full to make room for
+    /// one. `None` if the log is there already, or if the fast drives
+    /// cannot be made to hold every copy of every log chunk: then
+    /// nothing is moved, as one slow copy sets the pace.
+    pub fn log_step(&self) -> Option<Step> {
+        let slow = |p: &Pool, m: SlabRef| !p.drives[m.drive as usize].fast;
+        // Tried on a copy: every slow member must find a place.
+        let mut trial = self.clone();
+        let mut first = None;
+        let logs: Vec<ChunkId> =
+            self.chunks.iter().filter(|c| c.kind == ChunkKind::Log).map(|c| c.id).collect();
+        for id in logs {
+            for member in 0..LOG_COPIES {
+                while slow(&trial, trial.chunks[id as usize].members[member]) {
+                    let c = &trial.chunks[id as usize];
+                    let step = match trial.log_move_to(c, member) {
+                        Some(to) => Step::Log(id, member, to),
+                        None => {
+                            let (chunk, at, to) = trial.room_for_log(c, member)?;
+                            Step::Move(chunk, at, to)
+                        }
+                    };
+                    let (Step::Log(chunk, at, to) | Step::Move(chunk, at, to)) = step else {
+                        unreachable!()
+                    };
+                    trial.move_member(chunk, at, to).ok()?;
+                    first = first.or(Some(step));
+                }
+            }
+        }
+        first
+    }
+
     /// Whether new slabs may be taken on this drive.
     fn takes(&self, drive: DriveId) -> bool {
         let d = &self.drives[drive as usize];
@@ -563,7 +653,9 @@ impl Pool {
         let on = |c: &Chunk| c.members.iter().position(|m| m.drive == drive);
         for c in self.chunks.iter().filter(|c| c.kind == ChunkKind::Log) {
             if let Some(member) = on(c) {
-                return match target(self, c) {
+                // To a fast drive if the log is on fast drives.
+                let fast = self.log_move_to(c, member).filter(|_| self.drives[drive as usize].fast);
+                return match fast.or(target(self, c)) {
                     Some(to) => Step::Log(c.id, member, to),
                     None => Step::NoRoom,
                 };
@@ -880,6 +972,73 @@ mod tests {
         let mut small = Pool::new(Policy::default(), &[d; 3]).unwrap();
         small.alloc_log(1).unwrap();
         assert_eq!(small.pieces_without(0), None);
+    }
+
+    #[test]
+    fn the_log_goes_on_fast_drives_if_they_can_hold_all_of_it() {
+        let d = |n: u64| n * layout::SLAB + layout::RESERVED_HEAD + layout::RESERVED_TAIL;
+        let on = |p: &Pool| -> Vec<Vec<DriveId>> {
+            let logs = p.chunks.iter().filter(|c| c.kind == ChunkKind::Log);
+            logs.map(|c| c.members.iter().map(|m| m.drive).collect()).collect()
+        };
+        // Five slow drives and three small fast ones.
+        let mut p = Pool::new(Policy::default(), &[d(8), d(8), d(8), d(8), d(8), d(3), d(3), d(3)]).unwrap();
+        for i in 5..8 {
+            p.drives[i].fast = true;
+        }
+        p.alloc_log(2).unwrap();
+        assert_eq!(on(&p), [[5, 6, 7], [5, 6, 7]]);
+        assert_eq!(p.log_step(), None);
+        // What is left of the fast drives holds data like any other.
+        p.fill();
+        assert!(p.drives.iter().all(|d| d.free_slabs() == 0));
+        // Two fast drives are too few for three copies: the log is
+        // where it would be without them.
+        let mut p = Pool::new(Policy::default(), &[d(8), d(8), d(8), d(8), d(3), d(3)]).unwrap();
+        p.drives[4].fast = true;
+        p.drives[5].fast = true;
+        p.alloc_log(1).unwrap();
+        assert_eq!(on(&p), [[0, 1, 2]]);
+        assert_eq!(p.log_step(), None);
+        // A third comes: now each copy has a fast drive to go to.
+        let new = p.add_drive(d(3), 1).unwrap();
+        p.drives[new as usize].fast = true;
+        let mut moves = 0;
+        while let Some(Step::Log(chunk, member, to) | Step::Move(chunk, member, to)) = p.log_step() {
+            p.move_member(chunk, member, to).unwrap();
+            moves += 1;
+        }
+        assert_eq!(moves, 3);
+        // Fast drives that are full of data are made room on.
+        let mut full = Pool::new(Policy::default(), &[d(8), d(8), d(8), d(8), d(3), d(3)]).unwrap();
+        full.drives[4].fast = true;
+        full.drives[5].fast = true;
+        full.alloc_log(1).unwrap();
+        full.fill();
+        let new = full.add_drive(d(3), 1).unwrap();
+        full.drives[new as usize].fast = true;
+        let (mut logs, mut slabs) = (0, 0);
+        while let Some(step) = full.log_step() {
+            let (Step::Log(chunk, member, to) | Step::Move(chunk, member, to)) = step else { panic!() };
+            match step {
+                Step::Log(..) => logs += 1,
+                _ => slabs += 1,
+            }
+            full.move_member(chunk, member, to).unwrap();
+        }
+        assert_eq!((logs, slabs), (3, 2));
+        let mut now = on(&full)[0].clone();
+        now.sort_unstable();
+        assert_eq!(now, [4, 5, 6]);
+        let mut now = on(&p)[0].clone();
+        now.sort_unstable();
+        assert_eq!(now, [4, 5, 6]);
+        // A fast drive that leaves hands its copy to another fast
+        // one if there is one, else to a slow one.
+        let spare = p.add_drive(d(3), 2).unwrap();
+        p.drives[spare as usize].fast = true;
+        p.drives[4].leaving = true;
+        assert_eq!(p.leave_step(4), Step::Log(0, on(&p)[0].iter().position(|&x| x == 4).unwrap(), spare));
     }
 
     #[test]

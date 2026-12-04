@@ -19,7 +19,9 @@ const MAGIC_MAP: u64 = 0x3150_414d_5258_494d; // "MIXRMAP1"
 /// Format features a pool may use that an older mixraid must not
 /// touch. They are bits in every superblock and map header; a pool
 /// with a bit this build does not know is refused, unharmed. None yet.
-pub const KNOWN_INCOMPAT: u64 = INCOMPAT_TABLE | INCOMPAT_REMOVED;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_TABLE | INCOMPAT_REMOVED | INCOMPAT_CLASSES;
+/// The map says of each drive whether it is fast.
+pub const INCOMPAT_CLASSES: u64 = 4;
 /// A drive of the pool has been taken out of it.
 pub const INCOMPAT_REMOVED: u64 = 2;
 /// The pool map carries a table of the block device's pieces, and may
@@ -154,6 +156,11 @@ pub fn encode_map(pool: &Pool) -> Vec<u8> {
             body.extend(piece.to_le_bytes());
         }
     }
+    // Last, and only if any drive is fast: a byte for each.
+    if pool.drives.iter().any(|d| d.fast) {
+        incompat |= INCOMPAT_CLASSES;
+        body.extend(pool.drives.iter().map(|d| d.fast as u8));
+    }
     let len = body.len();
     body.resize(len.div_ceil(B) * B, 0);
 
@@ -211,7 +218,7 @@ impl MapHeader {
         let policy = Policy { parity: r.u8()?, max_width: r.u16()? as usize };
         let mut drives = Vec::new();
         for _ in 0..r.u16()? {
-            drives.push((r.u64()?, r.u64()?, DriveState::from_u8(r.u8()?)?));
+            drives.push((r.u64()?, r.u64()?, DriveState::from_u8(r.u8()?)?, false));
         }
         let mut chunks = Vec::new();
         for _ in 0..r.u32()? {
@@ -236,6 +243,15 @@ impl MapHeader {
         } else {
             None
         };
+        if self.incompat & INCOMPAT_CLASSES != 0 {
+            for d in &mut drives {
+                d.3 = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+            }
+        }
         Pool::from_parts(policy, self.pool, self.generation, drives, chunks, table).ok()
     }
 }
@@ -334,6 +350,19 @@ mod tests {
         pool.table[0] = pool.table[2];
         let bytes = encode_map(&pool);
         assert!(MapHeader::parse(&bytes[..B]).unwrap().decode(&bytes[B..]).is_none());
+    }
+
+    #[test]
+    fn fast_drives_round_trip_and_are_marked() {
+        let mut pool = pool();
+        pool.drives[1].fast = true;
+        pool.drives[4].fast = true;
+        let bytes = encode_map(&pool);
+        assert_eq!(bytes[32..40], INCOMPAT_CLASSES.to_le_bytes());
+        let back = MapHeader::parse(&bytes[..B]).unwrap().decode(&bytes[B..]).unwrap();
+        let fast: Vec<bool> = back.drives.iter().map(|d| d.fast).collect();
+        assert_eq!(fast, [false, true, false, false, true]);
+        assert_eq!(back.table, pool.table);
     }
 
     #[test]

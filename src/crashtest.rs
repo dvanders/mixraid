@@ -208,9 +208,24 @@ fn reopen(run: &Run, gone: &[DriveId]) -> Array<Arc<MemDev>> {
 /// Every cut point of the workload, with `gone` drives missing
 /// throughout. Returns how many cut points there were.
 fn every_cut(seed: u64, gone: &[DriveId]) -> i64 {
+    every_cut_of(&pool(), seed, gone)
+}
+
+/// The usual pool with the drives that hold the log marked fast: a
+/// flush then stops at the log, and blocks wait across flushes.
+fn fast_log_pool() -> Pool {
+    let mut pool = pool();
+    let log: Vec<DriveId> = pool.chunks[0].members.iter().map(|m| m.drive).collect();
+    for d in log {
+        pool.drives[d as usize].fast = true;
+    }
+    pool
+}
+
+fn every_cut_of(pool: &Pool, seed: u64, gone: &[DriveId]) -> i64 {
     let mut cut = 1;
     loop {
-        let run = run(seed, Some(cut), gone);
+        let run = run_on(pool.clone(), seed, Some(cut), gone);
         let what = format!("seed {seed}, cut {cut}, drives gone {gone:?}");
         let mut a = reopen(&run, gone);
         verify(&mut a, &run, &what);
@@ -261,6 +276,19 @@ fn power_cut_at_every_step_another_workload() {
 #[test]
 fn power_cut_at_every_step_a_third_workload() {
     every_cut(7, &[]);
+}
+
+#[test]
+fn power_cut_at_every_step_with_the_log_on_fast_drives() {
+    let cuts = every_cut_of(&fast_log_pool(), 1, &[]);
+    assert!(cuts > 100, "only {cuts} cut points");
+    every_cut_of(&fast_log_pool(), 5, &[]);
+}
+
+#[test]
+fn power_cut_with_the_log_on_fast_drives_and_two_drives_gone() {
+    // One of the log's drives and one other.
+    every_cut_of(&fast_log_pool(), 6, &[1, 4]);
 }
 
 #[test]
